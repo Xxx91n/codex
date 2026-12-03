@@ -2328,7 +2328,7 @@ version = "0.172.0-tri.1"
 
 [[package]]
 name = "codex-app-server-remote-client"
-version = "0.0.0"
+version = "0.172.0-tri.1"
 dependencies = [
  "codex-app-server-protocol",
  "codex-uds",
@@ -3538,7 +3538,7 @@ dependencies = [
 
 [[package]]
 name = "codex-execpolicy-rules"
-version = "0.0.0"
+version = "0.172.0-tri.1"
 dependencies = [
  "caseless",
  "codex-utils-absolute-path",
@@ -5212,7 +5212,7 @@ dependencies = [
 
 [[package]]
 name = "codex-thread-context-ids"
-version = "0.0.0"
+version = "0.172.0-tri.1"
 dependencies = [
  "codex-protocol",
  "codex-thread-context-ids-test-support",
@@ -5222,7 +5222,7 @@ dependencies = [
 
 [[package]]
 name = "codex-thread-context-ids-test-support"
-version = "0.0.0"
+version = "0.172.0-tri.1"
 dependencies = [
  "codex-thread-context-ids",
 ]
