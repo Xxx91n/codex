@@ -86,6 +86,7 @@
 | `codex-rs/core/src/context/turn_aborted.rs` | fork 的 `PREEMPTED_GUIDANCE` 及其注释（S-07）保留；上游对 guidance 文案的改动并入其余常量 |
 | `codex-rs/core/src/session/turn.rs` | fork 的 `take_preempted_history()` 装配块（ADR-0013/0015 preempt seam）保留；上游中断处理改动并入周边 |
 | `codex-rs/core/src/tasks/mod.rs` | fork 的 `turn_history_marker` 双 guidance 调用（`INTERRUPTED_GUIDANCE` + `INTERRUPTED_DEVELOPER_GUIDANCE`）保留；上游签名/参数变化并入 |
+| `codex-rs/app-server-protocol/schema/precomputed/app-server-exports-*.json.zst` | 生成物：整份取上游后跑 `just write-app-server-schema` 重生成；必须断言 fork 导出项 `/typescript/WebSearchProvider.ts` 仍存在，缺失即停 |
 
 白名单是活表：新增冲突文件必须经人确认后入表，不得由执行者自行判断。
 
