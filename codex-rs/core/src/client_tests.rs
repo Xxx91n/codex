@@ -1,4 +1,3 @@
-use super::AnthropicUpstreamKind;
 #[path = "client_runtime_auth_tests.rs"]
 mod runtime_auth_tests;
 
@@ -7,21 +6,17 @@ use super::ModelClient;
 use super::NonIncrementalReason;
 use super::PendingUnauthorizedRetry;
 use super::Prompt;
-use super::ThinkingEmission;
 use super::UnauthorizedRecoveryExecution;
-use super::UnsignedReplay;
 use super::X_CODEX_INSTALLATION_ID_HEADER;
 use super::X_CODEX_PARENT_THREAD_ID_HEADER;
 use super::X_CODEX_TURN_METADATA_HEADER;
 use super::X_CODEX_WINDOW_ID_HEADER;
 use super::X_OPENAI_SUBAGENT_HEADER;
-use super::thinking_400_recovery_class;
+use super::sampling_result_destination;
 use crate::AttestationContext;
 use crate::AttestationProvider;
 use crate::GenerateAttestationFuture;
 use crate::responses_metadata::CodexResponsesMetadata;
-use crate::responses_metadata::MAX_MCP_ATTRIBUTION_BYTES;
-use crate::responses_metadata::MCP_ATTRIBUTION_CLIENT_METADATA_KEY;
 use crate::test_support::TestCodexResponsesRequestKind;
 use crate::test_support::responses_metadata as test_responses_metadata;
 use base64::Engine;
@@ -54,14 +49,10 @@ use codex_protocol::ThreadId;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
-use codex_protocol::mcp::McpAttribution;
-use codex_protocol::mcp::McpAttributionSource;
-use codex_protocol::mcp::McpAttributionStatus;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ExecutedToolCall;
 use codex_protocol::models::FunctionCallOutputPayload;
-use codex_protocol::models::ImageReference;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::models::ToolResultMetadata;
@@ -74,7 +65,6 @@ use codex_protocol::openai_models::ReasoningEffortPreset;
 use codex_protocol::protocol::InternalSessionSource;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
-use codex_protocol_test_support::uuid_v7_item_id_generator_for_test;
 use codex_rollout_trace::ExecutionStatus;
 use codex_rollout_trace::InferenceTraceAttempt;
 use codex_rollout_trace::InferenceTraceContext;
@@ -87,6 +77,8 @@ use codex_runtime_agent_instance::AgentHostAuthorization;
 use codex_runtime_agent_instance::RuntimeAuthManager;
 use codex_runtime_agent_instance::RuntimeRegistrationMetadata;
 use codex_runtime_agent_instance::RuntimeRole;
+use codex_thread_context_ids::ThreadContextIds;
+use codex_thread_context_ids_test_support::thread_context_ids;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
@@ -123,19 +115,20 @@ use wiremock::matchers::path;
 const TEST_INSTALLATION_ID: &str = "11111111-1111-4111-8111-111111111111";
 
 fn test_model_client(session_source: SessionSource) -> ModelClient {
-    test_model_client_with_thread_id(ThreadId::new(), session_source)
+    test_model_client_with_ids(ThreadId::new(), session_source, thread_context_ids())
 }
 
-fn test_model_client_with_thread_id(
+fn test_model_client_with_ids(
     thread_id: ThreadId,
     session_source: SessionSource,
+    context_ids: ThreadContextIds,
 ) -> ModelClient {
     let provider = create_oss_provider_with_base_url("https://example.com/v1", WireApi::Responses);
     ModelClient::new(
         codex_model_provider::create_model_provider(provider, /*auth_manager*/ None),
         AgentIdentityAuthPolicy::JwtOnly,
         thread_id,
-        uuid_v7_item_id_generator_for_test(),
+        context_ids,
         session_source,
         "test_originator".to_string(),
         /*model_verbosity*/ None,
@@ -451,12 +444,38 @@ async fn client_setup_rebuilds_chatgpt_refresh_but_rejects_account_switches() {
             .current_client_setup(super::ClientRouting::ConfiguredProvider)
             .await;
         if expected_calls == 2 {
-            let setup = result.unwrap();
+            let mut setup = result.unwrap();
             let mut headers = http::HeaderMap::new();
             setup.api_auth.add_auth_headers(&mut headers).unwrap();
             assert_eq!(
                 headers.get(http::header::AUTHORIZATION).unwrap(),
                 &format!("Bearer {refreshed_token}")
+            );
+            let empty = http::HeaderMap::new();
+            // A configured provider using the same ChatGPT credentials cannot receive results.
+            assert_eq!(
+                sampling_result_destination(&setup, /*include_internal*/ true, &empty),
+                None
+            );
+            setup.api_provider.base_url = codex_model_provider_info::CHATGPT_CODEX_BASE_URL.into();
+            for (internal, response_headers, owner) in [
+                (true, &empty, setup.auth_owner.clone()),
+                (false, &empty, None),
+                (true, &headers, None),
+            ] {
+                assert_eq!(
+                    sampling_result_destination(&setup, internal, response_headers)
+                        .map(|destination| destination.owner),
+                    owner
+                );
+            }
+            setup.api_provider.headers.insert(
+                "openai-organization",
+                http::HeaderValue::from_static("another-organization"),
+            );
+            assert_eq!(
+                sampling_result_destination(&setup, /*include_internal*/ true, &empty),
+                None,
             );
             assert_eq!(setup.auth.unwrap().get_token().unwrap(), refreshed_token);
             assert_eq!(
@@ -578,7 +597,7 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
         recorder.attach_direct_call_to_output(
             &mut item,
             Some((recorded, permit)),
-            &session.item_id_generator,
+            &session.context_ids,
         );
         outputs.push(item);
     }
@@ -623,29 +642,17 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
         "private": { "resource": "raw-result-metadata" },
     })));
     let without_raw_metadata = output_with_tool_result_metadata(ToolResultMetadata::default());
-    let attribution = McpAttribution {
-        status: McpAttributionStatus::Complete,
-        error_reason: None,
-        sources: vec![McpAttributionSource {
-            connector_id: Some("connector_example".to_string()),
-            plugin_id: Some("example@openai-bundled".to_string()),
-            server_name: "codex_apps".to_string(),
-            tool_name: "search".to_string(),
-            first_turn_id: "turn_123".to_string(),
-        }],
-    };
     let prompt = Prompt {
         input: vec![output.clone(), omitted_output.clone()],
         ..Default::default()
     };
-    let mut responses_metadata = test_responses_metadata_for_client(
+    let responses_metadata = test_responses_metadata_for_client(
         &client,
         /*turn_id*/ None,
         format!("{}:0", client.state.thread_id),
         /*parent_thread_id*/ None,
         TestCodexResponsesRequestKind::Turn,
     );
-    responses_metadata.mcp_attribution = Some(attribution.clone());
     for (provider_grant, base_url, allowed) in [
         (false, "https://api.openai.com/v1", true),
         (false, "https://chatgpt.com/backend-api/codex", true),
@@ -696,15 +703,6 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
                 serde_json::to_value(&request)?["input"],
                 expected_wire_input
             );
-            let expected_json = allowed
-                .then(|| serde_json::to_string(&attribution).map(serde_json::Value::String))
-                .transpose()?;
-            assert_eq!(
-                serde_json::to_value(&request)?
-                    .get("client_metadata")
-                    .and_then(|metadata| metadata.get(MCP_ATTRIBUTION_CLIENT_METADATA_KEY)),
-                expected_json.as_ref(),
-            );
             let ws_client_metadata = client.build_ws_client_metadata(
                 &responses_metadata,
                 include_internal,
@@ -716,70 +714,9 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
             };
             let ws_request = serde_json::to_value(ws_request)?;
             assert_eq!(ws_request["input"], expected_wire_input);
-            assert_eq!(
-                ws_request
-                    .get("client_metadata")
-                    .and_then(|metadata| metadata.get(MCP_ATTRIBUTION_CLIENT_METADATA_KEY)),
-                expected_json.as_ref(),
-            );
-            assert!(
-                serde_json::to_value(&request)?
-                    .get("mcp_attribution")
-                    .is_none()
-            );
             assert_eq!(prompt.input, vec![output.clone(), omitted_output.clone()]);
         }
     }
-    responses_metadata.mcp_attribution = Some(McpAttribution {
-        status: McpAttributionStatus::AttributionError,
-        error_reason: Some(
-            codex_protocol::mcp::McpAttributionErrorReason::HistoryMissingCheckpoint,
-        ),
-        sources: attribution.sources.clone(),
-    });
-    let request = client.build_responses_request(
-        &prompt,
-        &test_model_info(),
-        /*effort*/ None,
-        codex_protocol::config_types::ReasoningSummary::None,
-        /*service_tier*/ None,
-        &responses_metadata,
-        /*include_internal*/ true,
-    )?;
-    assert_eq!(
-        request
-            .client_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(MCP_ATTRIBUTION_CLIENT_METADATA_KEY))
-            .map(|value| serde_json::from_str::<serde_json::Value>(value))
-            .transpose()?,
-        Some(json!({
-            "status": "attribution_error",
-            "sources": attribution.sources,
-            "error_reason": "history_missing_checkpoint",
-        })),
-    );
-
-    let mut oversized_attribution = attribution;
-    oversized_attribution.sources[0].tool_name = "a".repeat(MAX_MCP_ATTRIBUTION_BYTES);
-    responses_metadata.mcp_attribution = Some(oversized_attribution);
-    let request = client.build_responses_request(
-        &prompt,
-        &test_model_info(),
-        /*effort*/ None,
-        codex_protocol::config_types::ReasoningSummary::None,
-        /*service_tier*/ None,
-        &responses_metadata,
-        /*include_internal*/ true,
-    )?;
-    assert_eq!(
-        request.client_metadata.as_ref().and_then(|metadata| {
-            metadata
-                .get(MCP_ATTRIBUTION_CLIENT_METADATA_KEY)
-                .map(String::as_str)
-        }),
-        Some(r#"{"status":"attribution_error","error_reason":"payload_too_large"}"#),
-    );
     Ok(())
 }
 
@@ -1146,7 +1083,7 @@ async fn responses_http_preserves_raw_tool_metadata_for_openai_custom_endpoint()
 #[test_case::test_case(true; "responses_lite")]
 fn prefix_ids_track_thread_and_payload(responses_lite: bool) -> anyhow::Result<()> {
     let thread_id = ThreadId::new();
-    let client = test_model_client_with_thread_id(thread_id, SessionSource::Cli);
+    let client = test_model_client_with_ids(thread_id, SessionSource::Cli, thread_context_ids());
     let mut model = test_model_info();
     model.use_responses_lite = responses_lite;
     let instructions_index = usize::from(responses_lite);
@@ -1212,10 +1149,7 @@ fn prefix_ids_track_thread_and_payload(responses_lite: bool) -> anyhow::Result<(
         );
     }
 
-    let independent = build(
-        &test_model_client_with_thread_id(ThreadId::new(), SessionSource::Cli),
-        &prompt,
-    )?;
+    let independent = build(&test_model_client(SessionSource::Cli), &prompt)?;
     assert_ne!(
         independent.input[instructions_index].id(),
         changed_tools.input[instructions_index].id()
@@ -1450,7 +1384,9 @@ where
     }
 }
 
-fn started_inference_attempt(temp: &TempDir) -> anyhow::Result<InferenceTraceAttempt> {
+fn inference_trace_fixture(
+    temp: &TempDir,
+) -> anyhow::Result<(Arc<TraceWriter>, InferenceTraceAttempt)> {
     let writer = Arc::new(TraceWriter::create(
         temp.path(),
         "trace-1".to_string(),
@@ -1474,7 +1410,11 @@ fn started_inference_attempt(temp: &TempDir) -> anyhow::Result<InferenceTraceAtt
         "gpt-test".to_string(),
         "test-provider".to_string(),
     );
-    let attempt = inference_trace.start_attempt();
+    Ok((writer, inference_trace.start_attempt()))
+}
+
+fn started_inference_attempt(temp: &TempDir) -> anyhow::Result<InferenceTraceAttempt> {
+    let (writer, attempt) = inference_trace_fixture(temp)?;
     let request = json!({
         "model": "gpt-test",
         "input": [{
@@ -1492,6 +1432,66 @@ fn started_inference_attempt(temp: &TempDir) -> anyhow::Result<InferenceTraceAtt
     // Cancellation tests can start replaying as soon as this helper returns.
     writer.flush()?;
     Ok(attempt)
+}
+
+#[tokio::test]
+async fn prepared_prompt_trace_respects_connector_only_capture() -> anyhow::Result<()> {
+    let mut bound =
+        ExecutedToolCall::new("mcp__codex_apps__search".into(), json!({"query": "docs"}));
+    bound.set_tool_result_metadata(
+        ToolResultMetadata::default().with_result_id(Some(uuid::Uuid::new_v4())),
+    );
+    let unbound = ExecutedToolCall::new(
+        "exec_command".into(),
+        json!({"cmd": "unbound-shell-argument"}),
+    );
+    let mut item = ResponseItem::from(ResponseInputItem::CustomToolCallOutput {
+        call_id: "exec".into(),
+        name: None,
+        output: FunctionCallOutputPayload::from_text("done".into()),
+    });
+    item.append_executed_tool_calls(vec![unbound.clone(), bound.clone()]);
+    let prompt = Arc::new(Prompt {
+        input: vec![item],
+        ..Default::default()
+    });
+
+    for general in [false, true] {
+        let mut features = codex_features::Features::default();
+        features.enable(codex_features::Feature::ConnectorToolResultPassthrough);
+        if general {
+            features.enable(codex_features::Feature::ExecutedToolCallMetadata);
+        }
+        let mut client = test_model_client(SessionSource::Cli);
+        client.executed_tool_calls = Some(crate::tools::ExecutedToolCalls::new(
+            &features,
+            &codex_history::InitialHistory::New,
+        ));
+        let temp = TempDir::new()?;
+        let (writer, attempt) = inference_trace_fixture(&temp)?;
+        let prepared = client.prepared_prompt_for_trace(&attempt, &prompt);
+        attempt.record_started(br#"{"input":[]}"#, prepared, Vec::new(), || Ok(None));
+        writer.flush()?;
+        let rollout = replay_bundle(temp.path())?;
+        let payload = rollout
+            .raw_payloads
+            .values()
+            .find(|p| p.kind == RawPayloadKind::PreparedPrompt)
+            .expect("prepared prompt payload");
+        let recorded: serde_json::Value = serde_json::from_slice(
+            codex_rollout_trace::PayloadReader::new(temp.path()).read(payload)?,
+        )?;
+        let expected = if general {
+            json!([unbound, bound])
+        } else {
+            json!([bound])
+        };
+        assert_eq!(
+            recorded["input"][0]["internal_chat_message_metadata_passthrough"]["executed_tool_calls"],
+            expected
+        );
+    }
+    Ok(())
 }
 
 fn output_message(id: &str, text: &str) -> ResponseItem {
@@ -2187,7 +2187,7 @@ fn model_client_with_counting_attestation(
         codex_model_provider::create_model_provider(provider, auth_manager),
         AgentIdentityAuthPolicy::JwtOnly,
         ThreadId::new(),
-        uuid_v7_item_id_generator_for_test(),
+        thread_context_ids(),
         SessionSource::Exec,
         "test_originator".to_string(),
         /*model_verbosity*/ None,
@@ -2904,14 +2904,12 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
             rx_event,
             upstream_request_id: None,
             interrupt: None,
-            preempt: None,
         },
         telemetry: test_session_telemetry(),
         trace: attempt,
         client: Arc::clone(&test_model_client(SessionSource::Cli).state),
         interceptors: vec![Box::new(ReplaceOutput)],
         continuation: Some(last_response_tx),
-        preempt_reconciler: None,
     }
     .into_raw_stream()?;
     let mut delivered = Vec::new();
@@ -2933,1135 +2931,6 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
     )?;
     assert_eq!(recorded["output_items"], serde_json::to_value(&delivered)?);
     Ok(())
-}
-
-#[test]
-fn map_chat_role_handles_known_and_unknown_roles() {
-    assert_eq!(super::map_chat_role("developer"), "system");
-    assert_eq!(super::map_chat_role("assistant"), "assistant");
-    assert_eq!(super::map_chat_role("unknown-role"), "user");
-}
-
-#[test]
-fn build_chat_request_omits_responses_only_fields() {
-    use codex_protocol::models::ContentItem;
-    use codex_protocol::models::ResponseItem;
-
-    // T05 degradation: the chat wire body must never carry Responses-only
-    // controls (store / previous_response_id / reasoning / include).
-    let client = test_model_client(SessionSource::Cli);
-    let prompt = Prompt {
-        input: vec![ResponseItem::Message {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            role: "user".to_string(),
-            content: vec![ContentItem::InputText {
-                text: "hello".to_string(),
-            }],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        }],
-        ..Default::default()
-    };
-    let model_info = test_model_info();
-
-    let request = client
-        .new_session()
-        .build_chat_request(&prompt, &model_info, None)
-        .expect("chat request should build");
-    let obj = request.as_object().expect("request should be an object");
-    for field in [
-        "store",
-        "previous_response_id",
-        "reasoning",
-        "include",
-        "cache_control",
-    ] {
-        assert!(
-            !obj.contains_key(field),
-            "chat request must not contain responses-only field `{field}`"
-        );
-    }
-    assert_eq!(obj["model"], "gpt-test");
-    assert_eq!(obj["stream"], true);
-}
-
-#[test]
-fn build_messages_messages_serializes_tool_roundtrip_items() {
-    use codex_protocol::models::ContentItem;
-    use codex_protocol::models::FunctionCallOutputPayload;
-    use codex_protocol::models::ResponseItem;
-    use serde_json::json;
-
-    let input = vec![
-        ResponseItem::Message {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            role: "user".to_string(),
-            content: vec![ContentItem::InputText {
-                text: "hello".to_string(),
-            }],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::FunctionCall {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            name: "exec_command".to_string(),
-            namespace: None,
-            arguments: r#"{"cmd":"pwd"}"#.to_string(),
-            encrypted_function_args: None,
-            call_id: "toolu_1".to_string(),
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::FunctionCall {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            name: "notify".to_string(),
-            namespace: None,
-            arguments: String::new(),
-            encrypted_function_args: None,
-            call_id: "toolu_2".to_string(),
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::FunctionCallOutput {
-            id: None,
-            call_id: Some("toolu_1".to_string()),
-            name: None,
-            namespace: None,
-            output: FunctionCallOutputPayload::from_text("ok".to_string()),
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::FunctionCallOutput {
-            id: None,
-            call_id: Some("toolu_2".to_string()),
-            name: None,
-            namespace: None,
-            output: FunctionCallOutputPayload::from_text("sent".to_string()),
-            internal_chat_message_metadata_passthrough: None,
-        },
-    ];
-
-    let messages = super::build_messages_messages(
-        input,
-        ThinkingEmission::Standard {
-            unsigned: UnsignedReplay::Preserve,
-        },
-    );
-    assert_eq!(
-        messages,
-        vec![
-            json!({
-                "role": "user",
-                "content": [{"type": "text", "text": "hello"}],
-            }),
-            json!({
-                "role": "assistant",
-                "content": [
-                    {
-                        "type": "tool_use",
-                        "id": "toolu_1",
-                        "name": "exec_command",
-                        "input": {"cmd": "pwd"},
-                    },
-                    {
-                        "type": "tool_use",
-                        "id": "toolu_2",
-                        "name": "notify",
-                        // no-argument tools must serialize input as {}
-                        "input": {},
-                    },
-                ],
-            }),
-            json!({
-                "role": "user",
-                "content": [
-                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"},
-                    {"type": "tool_result", "tool_use_id": "toolu_2", "content": "sent"},
-                ],
-            }),
-        ]
-    );
-}
-
-#[test]
-fn build_messages_messages_emits_image_blocks_and_replays_thinking_with_signature() {
-    use codex_protocol::models::ContentItem;
-    use codex_protocol::models::ReasoningItemContent;
-    use codex_protocol::models::ResponseItem;
-
-    let input = vec![
-        ResponseItem::Message {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            role: "user".to_string(),
-            content: vec![
-                ContentItem::InputText {
-                    text: "what is this?".to_string(),
-                },
-                ContentItem::InputImage {
-                    image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,aGVsbG8=".to_string(),
-                    },
-                    detail: None,
-                },
-            ],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::Reasoning {
-            id: None,
-            summary: vec![],
-            content: Some(vec![
-                ReasoningItemContent::ReasoningText {
-                    text: "let me think".to_string(),
-                },
-                ReasoningItemContent::Text {
-                    text: " more".to_string(),
-                },
-            ]),
-            encrypted_content: Some("sig-abc".to_string()),
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::Message {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            role: "assistant".to_string(),
-            content: vec![ContentItem::OutputText {
-                text: "the answer".to_string(),
-                annotations: None,
-                logprobs: None,
-            }],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        },
-    ];
-
-    let messages = super::build_messages_messages(
-        input,
-        ThinkingEmission::Standard {
-            unsigned: UnsignedReplay::Preserve,
-        },
-    );
-    let user = &messages[0];
-    assert_eq!(user["role"], "user");
-    let blocks = user["content"].as_array().expect("user content array");
-    assert_eq!(blocks[0]["type"], "text");
-    assert_eq!(blocks[0]["text"], "what is this?");
-    assert_eq!(blocks[1]["type"], "image");
-    assert_eq!(blocks[1]["source"]["type"], "base64");
-    assert_eq!(blocks[1]["source"]["media_type"], "image/png");
-    assert_eq!(blocks[1]["source"]["data"], "aGVsbG8=");
-
-    // thinking must precede the assistant text within the same assistant
-    // message, per the Messages API ordering contract.
-    let assistant = &messages[1];
-    assert_eq!(assistant["role"], "assistant");
-    let content = assistant["content"].as_array().unwrap();
-    assert_eq!(content[0]["type"], "thinking");
-    assert_eq!(content[0]["thinking"], "let me think more");
-    assert_eq!(content[0]["signature"], "sig-abc");
-    assert_eq!(content[1]["type"], "text");
-    assert_eq!(content[1]["text"], "the answer");
-}
-
-#[test]
-fn build_messages_messages_drops_unsigned_thinking_replay_on_first_party_and_preserves_on_compatible()
- {
-    use codex_protocol::models::ReasoningItemContent;
-    use codex_protocol::models::ResponseItem;
-    // ADR-0009 revised the old unconditional-drop red line (ADR-0003) into a
-    // conditional dispatch: first-party upstreams drop unsigned blocks on the
-    // branches the server does not enforce (guard G1 escalates the manual +
-    // tool_use shape before send), while compatible endpoints must get the
-    // block back verbatim or the next tool round 400s (D-009 finding 4).
-    let input = vec![ResponseItem::Reasoning {
-        id: None,
-        summary: vec![],
-        content: Some(vec![ReasoningItemContent::ReasoningText {
-            text: "planning the answer".to_string(),
-        }]),
-        encrypted_content: None,
-        internal_chat_message_metadata_passthrough: None,
-    }];
-
-    let dropped = super::build_messages_messages(
-        input.clone(),
-        ThinkingEmission::Standard {
-            unsigned: UnsignedReplay::DropWarn,
-        },
-    );
-    assert!(
-        dropped.is_empty(),
-        "first-party unenforced branch drops the unsigned block"
-    );
-
-    let kept = super::build_messages_messages(
-        input.clone(),
-        ThinkingEmission::Standard {
-            unsigned: UnsignedReplay::Preserve,
-        },
-    );
-    assert_eq!(kept[0]["role"], "assistant");
-    assert_eq!(kept[0]["content"][0]["type"], "thinking");
-    assert_eq!(kept[0]["content"][0]["thinking"], "planning the answer");
-    assert!(
-        kept[0]["content"][0].get("signature").is_none(),
-        "preserved replay must not fabricate a signature"
-    );
-
-    let degraded = super::build_messages_messages(input, ThinkingEmission::Degrade);
-    assert!(
-        degraded.is_empty(),
-        "guard degradation strips every thinking-family block"
-    );
-}
-
-#[test]
-fn build_messages_request_emits_thinking_and_cache_control_when_configured() {
-    let mut provider =
-        create_oss_provider_with_base_url("https://example.com/v1", WireApi::Anthropic);
-    provider.anthropic_max_tokens = Some(128_000);
-    provider.anthropic_thinking_budget = Some(8_192);
-    provider.anthropic_prompt_caching = Some(true);
-    let client = ModelClient::new(
-        codex_model_provider::create_model_provider(provider, /*auth_manager*/ None),
-        AgentIdentityAuthPolicy::JwtOnly,
-        ThreadId::new(),
-        uuid_v7_item_id_generator_for_test(),
-        SessionSource::Cli,
-        "test_originator".to_string(),
-        None,
-        true,
-        false,
-        false,
-        /*include_timing_metrics*/ false,
-        None,
-        false,
-        /*output_token_replay_enabled*/ false,
-        /*attestation_provider*/ None,
-        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
-        codex_model_provider::WorkspaceRoutingContext::new(
-            "https://chatgpt.com/backend-api".into(),
-        ),
-        /*request_contributors*/ Vec::new(),
-    );
-    let mut prompt = Prompt::default();
-    let tool = ToolSpec::Function(ResponsesApiTool {
-        name: "exec_command".to_string(),
-        description: "run".to_string(),
-        strict: false,
-        defer_loading: None,
-        parameters: JsonSchema::default(),
-        output_schema: None,
-    });
-    prompt.tools = Arc::from(vec![tool]);
-    let model_info = test_model_info();
-    let request = client
-        .new_session()
-        .build_messages_request(&prompt, &model_info, None)
-        .expect("messages request should build");
-    let obj = request.as_object().expect("object");
-    assert_eq!(obj["thinking"]["type"], "enabled");
-    assert_eq!(obj["thinking"]["budget_tokens"], 8_192);
-    let system = obj["system"]
-        .as_array()
-        .expect("system should be block array");
-    assert_eq!(system[0]["cache_control"]["type"], "ephemeral");
-    let tools = obj["tools"].as_array().unwrap();
-    assert_eq!(tools.last().unwrap()["cache_control"]["type"], "ephemeral");
-}
-
-#[test]
-fn build_messages_request_clamps_thinking_budget_below_max_tokens() {
-    let mut provider =
-        create_oss_provider_with_base_url("https://example.com/v1", WireApi::Anthropic);
-    provider.anthropic_max_tokens = Some(4_096);
-    provider.anthropic_thinking_budget = Some(100_000);
-    let client = ModelClient::new(
-        codex_model_provider::create_model_provider(provider, /*auth_manager*/ None),
-        AgentIdentityAuthPolicy::JwtOnly,
-        ThreadId::new(),
-        uuid_v7_item_id_generator_for_test(),
-        SessionSource::Cli,
-        "test_originator".to_string(),
-        None,
-        true,
-        false,
-        false,
-        /*include_timing_metrics*/ false,
-        None,
-        false,
-        /*output_token_replay_enabled*/ false,
-        /*attestation_provider*/ None,
-        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
-        codex_model_provider::WorkspaceRoutingContext::new(
-            "https://chatgpt.com/backend-api".into(),
-        ),
-        /*request_contributors*/ Vec::new(),
-    );
-    let prompt = Prompt::default();
-    let model_info = test_model_info();
-    let request = client
-        .new_session()
-        .build_messages_request(&prompt, &model_info, None)
-        .expect("messages request should build");
-    let obj = request.as_object().expect("object");
-    // doc contract: budget_tokens must be < max_tokens
-    assert_eq!(obj["thinking"]["budget_tokens"], 4_096 - 1);
-}
-
-#[test]
-fn build_messages_request_metadata_max_tokens_relaxes_thinking_clamp() {
-    // Ticket 29 / A-007 联动验证: with no explicit provider budget, the
-    // model-catalog max_output_tokens metadata now drives max_tokens, so the
-    // thinking clamp widens accordingly instead of hitting the 8192 wall.
-    let mut provider =
-        create_oss_provider_with_base_url("https://example.com/v1", WireApi::Anthropic);
-    provider.anthropic_max_tokens = None;
-    provider.anthropic_thinking_budget = Some(100_000);
-    let client = ModelClient::new(
-        codex_model_provider::create_model_provider(provider, /*auth_manager*/ None),
-        AgentIdentityAuthPolicy::JwtOnly,
-        ThreadId::new(),
-        uuid_v7_item_id_generator_for_test(),
-        SessionSource::Cli,
-        "test_originator".to_string(),
-        None,
-        true,
-        false,
-        false,
-        /*include_timing_metrics*/ false,
-        None,
-        false,
-        /*output_token_replay_enabled*/ false,
-        /*attestation_provider*/ None,
-        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
-        codex_model_provider::WorkspaceRoutingContext::new(
-            "https://chatgpt.com/backend-api".into(),
-        ),
-        /*request_contributors*/ Vec::new(),
-    );
-    let prompt = Prompt::default();
-    let mut model_info = test_model_info();
-    model_info.max_output_tokens = Some(200_000);
-    let request = client
-        .new_session()
-        .build_messages_request(&prompt, &model_info, None)
-        .expect("messages request should build");
-    let obj = request.as_object().expect("object");
-    // Metadata wins (capped at the managed ceiling): max_tokens = 128_000...
-    assert_eq!(obj["max_tokens"], 128_000);
-    // ...and the thinking budget keeps its configured value (100_000) under
-    // that ceiling instead of being cut by the 8192 wall.
-    assert_eq!(obj["thinking"]["budget_tokens"], 100_000);
-
-    // Below the cap the metadata value passes through uncapped.
-    let mut provider =
-        create_oss_provider_with_base_url("https://example.com/v1", WireApi::Anthropic);
-    provider.anthropic_max_tokens = None;
-    provider.anthropic_thinking_budget = Some(100_000);
-    let client = ModelClient::new(
-        codex_model_provider::create_model_provider(provider, /*auth_manager*/ None),
-        AgentIdentityAuthPolicy::JwtOnly,
-        ThreadId::new(),
-        uuid_v7_item_id_generator_for_test(),
-        SessionSource::Cli,
-        "test_originator".to_string(),
-        None,
-        true,
-        false,
-        false,
-        /*include_timing_metrics*/ false,
-        None,
-        false,
-        /*output_token_replay_enabled*/ false,
-        /*attestation_provider*/ None,
-        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
-        codex_model_provider::WorkspaceRoutingContext::new(
-            "https://chatgpt.com/backend-api".into(),
-        ),
-        /*request_contributors*/ Vec::new(),
-    );
-    let mut model_info = test_model_info();
-    model_info.max_output_tokens = Some(64_000);
-    let request = client
-        .new_session()
-        .build_messages_request(&prompt, &model_info, None)
-        .expect("messages request should build");
-    let obj = request.as_object().expect("object");
-    assert_eq!(obj["max_tokens"], 64_000);
-    assert_eq!(obj["thinking"]["budget_tokens"], 64_000 - 1);
-}
-
-#[test]
-fn build_messages_request_uses_top_level_system_and_max_tokens() {
-    let client = test_model_client(SessionSource::Cli);
-    let prompt = Prompt::default();
-    let model_info = test_model_info();
-
-    let request = client
-        .new_session()
-        .build_messages_request(&prompt, &model_info, None)
-        .expect("messages request should build");
-    let obj = request.as_object().expect("request should be an object");
-    assert_eq!(obj["model"], "gpt-test");
-    assert_eq!(obj["stream"], true);
-    assert!(obj["max_tokens"].is_u64());
-    assert!(obj.contains_key("system"));
-    for field in ["store", "previous_response_id", "reasoning", "include"] {
-        assert!(
-            !obj.contains_key(field),
-            "messages request must not contain responses-only field `{field}`"
-        );
-    }
-}
-
-#[test]
-fn build_chat_request_emits_reasoning_effort_when_session_sets_it() {
-    use codex_protocol::openai_models::ReasoningEffort;
-
-    let client = test_model_client(SessionSource::Cli);
-    let prompt = Prompt::default();
-    let model_info = test_model_info();
-
-    let request = client
-        .new_session()
-        .build_chat_request(&prompt, &model_info, Some(ReasoningEffort::High))
-        .expect("chat request should build");
-    assert_eq!(request["reasoning_effort"], "high");
-
-    // Without an effort the field stays absent (model default applies).
-    let request = client
-        .new_session()
-        .build_chat_request(&prompt, &model_info, None)
-        .expect("chat request should build");
-    assert!(request.get("reasoning_effort").is_none());
-}
-
-#[test]
-fn build_messages_request_session_effort_buckets_to_budget_tokens() {
-    use codex_protocol::openai_models::ReasoningEffort;
-
-    let mut provider =
-        create_oss_provider_with_base_url("https://example.com/v1", WireApi::Anthropic);
-    provider.anthropic_max_tokens = Some(128_000);
-    provider.anthropic_thinking_budget = Some(8_192);
-    let client = ModelClient::new(
-        codex_model_provider::create_model_provider(provider, /*auth_manager*/ None),
-        AgentIdentityAuthPolicy::JwtOnly,
-        ThreadId::new(),
-        uuid_v7_item_id_generator_for_test(),
-        SessionSource::Cli,
-        "test_originator".to_string(),
-        None,
-        true,
-        false,
-        false,
-        /*include_timing_metrics*/ false,
-        None,
-        false,
-        /*output_token_replay_enabled*/ false,
-        /*attestation_provider*/ None,
-        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
-        codex_model_provider::WorkspaceRoutingContext::new(
-            "https://chatgpt.com/backend-api".into(),
-        ),
-        /*request_contributors*/ Vec::new(),
-    );
-    let prompt = Prompt::default();
-    let model_info = test_model_info();
-
-    let request = client
-        .new_session()
-        .build_messages_request(&prompt, &model_info, Some(ReasoningEffort::Low))
-        .expect("messages request should build");
-    // Session effort wins over the legacy 8192 budget: low buckets to 1024.
-    assert_eq!(request["thinking"]["budget_tokens"], 1_024);
-
-    // No session effort: the legacy budget path is unchanged.
-    let request = client
-        .new_session()
-        .build_messages_request(&prompt, &model_info, None)
-        .expect("messages request should build");
-    assert_eq!(request["thinking"]["budget_tokens"], 8_192);
-}
-
-#[test]
-fn build_messages_request_adaptive_mode_maps_effort_to_output_config() {
-    use codex_protocol::openai_models::ReasoningEffort;
-
-    let mut provider =
-        create_oss_provider_with_base_url("https://example.com/v1", WireApi::Anthropic);
-    provider.anthropic_adaptive_thinking = true;
-    let client = ModelClient::new(
-        codex_model_provider::create_model_provider(provider, /*auth_manager*/ None),
-        AgentIdentityAuthPolicy::JwtOnly,
-        ThreadId::new(),
-        uuid_v7_item_id_generator_for_test(),
-        SessionSource::Cli,
-        "test_originator".to_string(),
-        None,
-        true,
-        false,
-        false,
-        /*include_timing_metrics*/ false,
-        None,
-        false,
-        /*output_token_replay_enabled*/ false,
-        /*attestation_provider*/ None,
-        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
-        codex_model_provider::WorkspaceRoutingContext::new(
-            "https://chatgpt.com/backend-api".into(),
-        ),
-        /*request_contributors*/ Vec::new(),
-    );
-    let prompt = Prompt::default();
-    let model_info = test_model_info();
-
-    let request = client
-        .new_session()
-        .build_messages_request(&prompt, &model_info, Some(ReasoningEffort::Medium))
-        .expect("messages request should build");
-    assert_eq!(request["thinking"]["type"], "adaptive");
-    assert_eq!(request["output_config"]["effort"], "medium");
-    assert!(request["thinking"].get("budget_tokens").is_none());
-}
-
-#[test]
-fn build_chat_messages_serializes_tool_roundtrip_items() {
-    use codex_protocol::models::ContentItem;
-    use codex_protocol::models::FunctionCallOutputPayload;
-    use codex_protocol::models::ResponseItem;
-    use serde_json::json;
-
-    let input = vec![
-        ResponseItem::Message {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            role: "user".to_string(),
-            content: vec![ContentItem::InputText {
-                text: "hello".to_string(),
-            }],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::FunctionCall {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            name: "exec_command".to_string(),
-            namespace: None,
-            arguments: r#"{"cmd":"pwd"}"#.to_string(),
-            encrypted_function_args: None,
-            call_id: "call_1".to_string(),
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::FunctionCall {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            name: "notify".to_string(),
-            namespace: None,
-            arguments: "{}".to_string(),
-            encrypted_function_args: None,
-            call_id: "call_2".to_string(),
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::FunctionCallOutput {
-            id: None,
-            call_id: Some("call_1".to_string()),
-            name: None,
-            namespace: None,
-            output: FunctionCallOutputPayload::from_text("ok".to_string()),
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::FunctionCallOutput {
-            id: None,
-            call_id: Some("call_2".to_string()),
-            name: None,
-            namespace: None,
-            output: FunctionCallOutputPayload::from_text("sent".to_string()),
-            internal_chat_message_metadata_passthrough: None,
-        },
-    ];
-
-    let messages = super::build_chat_messages("be helpful", input);
-    assert_eq!(
-        messages,
-        vec![
-            json!({"role":"system","content":"be helpful"}),
-            json!({"role":"user","content":"hello"}),
-            // Parallel calls from one turn replay as a single assistant message
-            // with a multi-entry tool_calls array: strict OpenAI-compatible
-            // servers 400 on assistant-split replays.
-            json!({
-                "role":"assistant",
-                "content":"",
-                "tool_calls":[
-                    {
-                        "id":"call_1",
-                        "type":"function",
-                        "function":{"name":"exec_command","arguments":"{\"cmd\":\"pwd\"}"}
-                    },
-                    {
-                        "id":"call_2",
-                        "type":"function",
-                        "function":{"name":"notify","arguments":"{}"}
-                    }
-                ]
-            }),
-            json!({"role":"tool","tool_call_id":"call_1","content":"ok"}),
-            json!({"role":"tool","tool_call_id":"call_2","content":"sent"}),
-        ]
-    );
-}
-
-#[test]
-fn build_chat_messages_keeps_tool_results_adjacent_to_tool_calls() {
-    // Regression (fork): a Message or Reasoning item landing between a
-    // FunctionCall and its FunctionCallOutput must not split the eventual
-    // assistant(tool_calls) message from its tool results. NVIDIA NIM
-    // (kimi/minimax) hard-500s a replay whose tool result does not directly
-    // follow its tool_calls ("Failed to generate completions").
-    use codex_protocol::models::ContentItem;
-    use codex_protocol::models::FunctionCallOutputPayload;
-    use codex_protocol::models::ResponseItem;
-    use serde_json::json;
-
-    let input = vec![
-        ResponseItem::Message {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            role: "user".to_string(),
-            content: vec![ContentItem::InputText {
-                text: "hi".to_string(),
-            }],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::FunctionCall {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            name: "exec_command".to_string(),
-            namespace: None,
-            arguments: "{}".to_string(),
-            encrypted_function_args: None,
-            call_id: "call_1".to_string(),
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::Message {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            role: "assistant".to_string(),
-            content: vec![ContentItem::InputText {
-                text: "let me check".to_string(),
-            }],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::Message {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            role: "developer".to_string(),
-            content: vec![ContentItem::InputText {
-                text: "<environment_context/>".to_string(),
-            }],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::FunctionCallOutput {
-            id: None,
-            call_id: Some("call_1".to_string()),
-            name: None,
-            namespace: None,
-            output: FunctionCallOutputPayload::from_text("ok".to_string()),
-            internal_chat_message_metadata_passthrough: None,
-        },
-    ];
-
-    let messages = super::build_chat_messages("be helpful", input);
-    assert_eq!(
-        messages,
-        vec![
-            json!({"role":"system","content":"be helpful"}),
-            json!({"role":"user","content":"hi"}),
-            // Deferred: emitted ahead of the tool_calls message so the pair
-            // assistant(tool_calls) -> tool stays adjacent.
-            json!({"role":"assistant","content":"let me check"}),
-            json!({"role":"system","content":"<environment_context/>"}),
-            json!({
-                "role":"assistant",
-                "content":"",
-                "tool_calls":[
-                    {
-                        "id":"call_1",
-                        "type":"function",
-                        "function":{"name":"exec_command","arguments":"{}"}
-                    }
-                ]
-            }),
-            json!({"role":"tool","tool_call_id":"call_1","content":"ok"}),
-        ]
-    );
-}
-
-/// Defect ① outbound (ticket 27 / A-002): a `redacted_thinking` block
-/// must round-trip as its own wire block (data + signature), never as a
-/// thinking block (which would 400 on the server). The IR shape from
-/// the Messages SSE state machine is content: None + encrypted_content
-/// combining payload and signature as "data\0sig" (fork-internal
-/// delimiter); the dedicated arm reconstructs the
-/// redacted_thinking block before the general signed-thinking arm sees it.
-#[test]
-fn build_messages_messages_emits_redacted_thinking_block_verbatim() {
-    use codex_protocol::models::ResponseItem;
-    let input = vec![
-        ResponseItem::Message {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            role: "user".to_string(),
-            content: vec![codex_protocol::models::ContentItem::InputText {
-                text: "ask".to_string(),
-            }],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::Reasoning {
-            id: None,
-            summary: vec![],
-            // Fork-internal redacted_thinking IR encoding (ticket 27 def-①):
-            // payload+sig combined as "data\0sig" in encrypted_content,
-            // content is None (the structural discriminator vs. signed
-            // thinking, which always carries content: Some([ReasoningText])).
-            content: None,
-            encrypted_content: Some("data-r-out-1\0sig-r-out-1".to_string()),
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::Message {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            role: "assistant".to_string(),
-            content: vec![codex_protocol::models::ContentItem::OutputText {
-                text: "answer".to_string(),
-                annotations: None,
-                logprobs: None,
-            }],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        },
-    ];
-    let messages = super::build_messages_messages(
-        input,
-        ThinkingEmission::Standard {
-            unsigned: UnsignedReplay::Preserve,
-        },
-    );
-    // The user message is preserved.
-    assert_eq!(messages[0]["role"], "user");
-    // The assistant turn opens with the redacted_thinking block (verbatim
-    // payload + signature), followed by the text block.
-    let assistant = messages
-        .iter()
-        .find(|m| m["role"] == "assistant")
-        .expect("assistant turn");
-    let content = assistant["content"]
-        .as_array()
-        .expect("assistant content array");
-    assert_eq!(
-        content[0]["type"], "redacted_thinking",
-        "first block must be redacted_thinking, not thinking"
-    );
-    assert_eq!(
-        content[0]["data"], "data-r-out-1",
-        "encrypted payload must round-trip verbatim"
-    );
-    assert_eq!(
-        content[0]["signature"], "sig-r-out-1",
-        "signature must round-trip verbatim"
-    );
-    assert_eq!(content[1]["type"], "text");
-    assert_eq!(content[1]["text"], "answer");
-}
-// ---- ADR-0009: thinking-drop conditional red line + guards G1/G3 ----
-
-/// Anthropic model client for the ADR-0009 thinking-replay tests, pointed at
-/// `base_url` with the manual thinking track active via the legacy budget.
-fn thinking_replay_client(base_url: &str, adaptive: bool) -> ModelClient {
-    let mut provider = create_oss_provider_with_base_url(base_url, WireApi::Anthropic);
-    provider.anthropic_max_tokens = Some(128_000);
-    provider.anthropic_thinking_budget = Some(4_096);
-    provider.anthropic_adaptive_thinking = adaptive;
-    ModelClient::new(
-        codex_model_provider::create_model_provider(provider, /*auth_manager*/ None),
-        AgentIdentityAuthPolicy::JwtOnly,
-        ThreadId::new(),
-        uuid_v7_item_id_generator_for_test(),
-        SessionSource::Cli,
-        "test_originator".to_string(),
-        None,
-        true,
-        false,
-        false,
-        /*include_timing_metrics*/ false,
-        None,
-        false,
-        /*output_token_replay_enabled*/ false,
-        /*attestation_provider*/ None,
-        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
-        codex_model_provider::WorkspaceRoutingContext::new(
-            "https://chatgpt.com/backend-api".into(),
-        ),
-        /*request_contributors*/ Vec::new(),
-    )
-}
-
-/// A tool round mid-flight: unsigned-or-signed reasoning (by flag), a
-/// tool_use call, and its result — the final assistant message carries a
-/// tool_use block, the shape that hard-400s under manual thinking when the
-/// replay cannot lead with a thinking block (ADR-0009 / guard G1).
-fn thinking_replay_tool_use_history(signed: bool) -> Vec<codex_protocol::models::ResponseItem> {
-    use codex_protocol::models::ContentItem;
-    use codex_protocol::models::FunctionCallOutputPayload;
-    use codex_protocol::models::ReasoningItemContent;
-    use codex_protocol::models::ResponseItem;
-    vec![
-        ResponseItem::Message {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            role: "user".to_string(),
-            content: vec![ContentItem::InputText {
-                text: "run it".to_string(),
-            }],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::Reasoning {
-            id: None,
-            summary: vec![],
-            content: Some(vec![ReasoningItemContent::ReasoningText {
-                text: "planning".to_string(),
-            }]),
-            encrypted_content: if signed {
-                Some("sig-replay-1".to_string())
-            } else {
-                None
-            },
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::FunctionCall {
-            encrypted_content: None,
-            status: None,
-            id: None,
-            name: "shell".to_string(),
-            namespace: None,
-            arguments: r#"{"cmd":"true"}"#.to_string(),
-            encrypted_function_args: None,
-            call_id: "toolu_replay_1".to_string(),
-            internal_chat_message_metadata_passthrough: None,
-        },
-        ResponseItem::FunctionCallOutput {
-            id: None,
-            call_id: Some("toolu_replay_1".to_string()),
-            name: None,
-            namespace: None,
-            output: FunctionCallOutputPayload::from_text("done".to_string()),
-            internal_chat_message_metadata_passthrough: None,
-        },
-    ]
-}
-
-#[test]
-fn build_messages_request_thinking_replay_first_party_manual_tool_use_degrades() {
-    // Guard G1: on a first-party upstream the manual (enabled) track with a
-    // trailing tool_use turn whose unsigned thinking was dropped would be
-    // hard-400ed; the builder must strip the thinking parameter and all
-    // thinking blocks instead of sending the doomed shape bare.
-    let client = thinking_replay_client("https://api.anthropic.com/v1", false);
-    let mut prompt = Prompt::default();
-    prompt.input = thinking_replay_tool_use_history(/*signed*/ false);
-    let request = client
-        .new_session()
-        .build_messages_request(&prompt, &test_model_info(), None)
-        .expect("messages request should build");
-    assert!(
-        request.get("thinking").is_none(),
-        "G1 must drop the thinking parameter, not bare-send manual+tool_use"
-    );
-    let assistant = &request["messages"][1];
-    assert_eq!(assistant["role"], "assistant");
-    let blocks = assistant["content"].as_array().expect("assistant blocks");
-    assert_eq!(blocks.len(), 1, "degraded round strips thinking blocks too");
-    assert_eq!(blocks[0]["type"], "tool_use");
-}
-
-#[test]
-fn build_messages_request_thinking_replay_first_party_manual_signed_leads_and_keeps() {
-    // Control for G1: a signed thinking block replayed verbatim leads the
-    // tool-use turn, satisfying the first-party contract; no degradation.
-    let client = thinking_replay_client("https://api.anthropic.com/v1", false);
-    let mut prompt = Prompt::default();
-    prompt.input = thinking_replay_tool_use_history(/*signed*/ true);
-    let request = client
-        .new_session()
-        .build_messages_request(&prompt, &test_model_info(), None)
-        .expect("messages request should build");
-    assert_eq!(request["thinking"]["type"], "enabled");
-    let blocks = request["messages"][1]["content"]
-        .as_array()
-        .expect("assistant blocks");
-    assert_eq!(blocks[0]["type"], "thinking");
-    assert_eq!(blocks[0]["signature"], "sig-replay-1");
-    assert_eq!(blocks[1]["type"], "tool_use");
-}
-
-#[test]
-fn build_messages_request_thinking_replay_first_party_adaptive_drops_unsigned_without_degrading() {
-    // ADR-0009 first-party adaptive branch: the server does not enforce the
-    // leading thinking block, so dropping the unsigned block with a warn
-    // leaves the adaptive parameter untouched.
-    use codex_protocol::openai_models::ReasoningEffort;
-    let client = thinking_replay_client("https://api.anthropic.com/v1", true);
-    let mut prompt = Prompt::default();
-    prompt.input = thinking_replay_tool_use_history(/*signed*/ false);
-    let request = client
-        .new_session()
-        .build_messages_request(&prompt, &test_model_info(), Some(ReasoningEffort::Medium))
-        .expect("messages request should build");
-    assert_eq!(request["thinking"]["type"], "adaptive");
-    assert_eq!(request["output_config"]["effort"], "medium");
-    let blocks = request["messages"][1]["content"]
-        .as_array()
-        .expect("assistant blocks");
-    assert_eq!(blocks.len(), 1);
-    assert_eq!(blocks[0]["type"], "tool_use");
-}
-
-#[test]
-fn build_messages_request_thinking_replay_compatible_preserves_unsigned_block() {
-    // ADR-0009 third-party branch: /anthropic-compatible endpoints never sign
-    // blocks; the unsigned block must go back verbatim (no signature field)
-    // and the manual thinking parameter stays.
-    let client = thinking_replay_client("https://gateway.example.internal/v1", false);
-    let mut prompt = Prompt::default();
-    prompt.input = thinking_replay_tool_use_history(/*signed*/ false);
-    let request = client
-        .new_session()
-        .build_messages_request(&prompt, &test_model_info(), None)
-        .expect("messages request should build");
-    assert_eq!(request["thinking"]["type"], "enabled");
-    let blocks = request["messages"][1]["content"]
-        .as_array()
-        .expect("assistant blocks");
-    assert_eq!(blocks[0]["type"], "thinking");
-    assert_eq!(blocks[0]["thinking"], "planning");
-    assert!(blocks[0].get("signature").is_none());
-    assert_eq!(blocks[1]["type"], "tool_use");
-}
-
-#[test]
-fn build_messages_request_thinking_replay_degraded_forces_strip() {
-    // G3's forced-degradation entry point: even a signed replay is stripped
-    // along with the thinking parameter for the one bounded retry.
-    let client = thinking_replay_client("https://api.anthropic.com/v1", false);
-    let mut prompt = Prompt::default();
-    prompt.input = thinking_replay_tool_use_history(/*signed*/ true);
-    let request = client
-        .new_session()
-        .build_messages_request_degraded(&prompt, &test_model_info(), None, true)
-        .expect("degraded messages request should build");
-    assert!(request.get("thinking").is_none());
-    let blocks = request["messages"][1]["content"]
-        .as_array()
-        .expect("assistant blocks");
-    assert_eq!(blocks.len(), 1);
-    assert_eq!(blocks[0]["type"], "tool_use");
-}
-
-#[test]
-fn thinking_replay_400_recovery_class_matches_the_three_documented_texts() {
-    // D-009 finding 3: the three 400 texts guard G3 recognizes.
-    assert_eq!(
-        thinking_400_recovery_class(
-            "messages.1.content.0: Expected `thinking` or `redacted_thinking`, but found `text`"
-        ),
-        Some("expected-thinking-first")
-    );
-    assert_eq!(
-        thinking_400_recovery_class("Expected thinking or redacted_thinking at content index 0"),
-        Some("expected-thinking-first")
-    );
-    assert_eq!(
-        thinking_400_recovery_class(
-            "thinking blocks cannot be modified once they have been sent to the model"
-        ),
-        Some("thinking-immutable")
-    );
-    assert_eq!(
-        thinking_400_recovery_class("INVALID SIGNATURE in thinking block"),
-        Some("invalid-signature")
-    );
-}
-
-#[test]
-fn thinking_replay_400_recovery_class_rejects_unrelated_errors() {
-    assert_eq!(thinking_400_recovery_class("invalid_api_key"), None);
-    assert_eq!(
-        thinking_400_recovery_class("prompt is too long: 300000 tokens > 200000 maximum"),
-        None
-    );
-    assert_eq!(thinking_400_recovery_class(""), None);
-}
-
-#[test]
-fn thinking_replay_upstream_kind_classifies_by_host() {
-    // ADR-0009 discriminator: anthropic.com hosts are first-party; anything
-    // else (gateways, local mocks, lookalike suffixes) fails open to
-    // Compatible so third-party blocks are never silently dropped.
-    assert_eq!(
-        AnthropicUpstreamKind::from_base_url(Some("https://api.anthropic.com/v1")),
-        AnthropicUpstreamKind::FirstParty
-    );
-    assert_eq!(
-        AnthropicUpstreamKind::from_base_url(Some("https://api.anthropic.com:443")),
-        AnthropicUpstreamKind::FirstParty
-    );
-    assert_eq!(
-        AnthropicUpstreamKind::from_base_url(Some("https://ANTHROPIC.COM")),
-        AnthropicUpstreamKind::FirstParty
-    );
-    assert_eq!(
-        AnthropicUpstreamKind::from_base_url(Some("https://api.anthropic.com.attacker.example/")),
-        AnthropicUpstreamKind::Compatible
-    );
-    assert_eq!(
-        AnthropicUpstreamKind::from_base_url(Some(
-            "https://bedrock-runtime.us-east-1.amazonaws.com"
-        )),
-        AnthropicUpstreamKind::Compatible
-    );
-    assert_eq!(
-        AnthropicUpstreamKind::from_base_url(Some("http://localhost:43123/v1")),
-        AnthropicUpstreamKind::Compatible
-    );
-    assert_eq!(
-        AnthropicUpstreamKind::from_base_url(None),
-        AnthropicUpstreamKind::Compatible
-    );
 }
 
 #[tokio::test]
