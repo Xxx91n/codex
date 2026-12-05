@@ -16,7 +16,7 @@ use crate::eol_checksum_repair::ChecksumFamily;
 use crate::eol_checksum_repair::detect_checksum_family_drift;
 use crate::eol_checksum_repair::migrator_embedded_family;
 use crate::eol_checksum_repair::repair_eol_checksum_family;
-use crate::migrations::repair_legacy_recency_migration_version;
+use crate::migrations::run_migrations;
 use crate::runtime::recovery::RuntimeDbInitError;
 use crate::telemetry;
 use crate::telemetry::DbKind;
@@ -33,6 +33,7 @@ use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::sqlite::SqliteSynchronous;
 use std::path::Path;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -287,6 +288,22 @@ impl SqliteConfig {
         probe_nfs(self.home(), &self.is_nfs).await
     }
 
+    pub async fn prefers_rollback_journal(&self) -> bool {
+        self.is_nfs()
+            .await
+            .is_ok_and(|is_nfs| self.journal_mode_policy(is_nfs).prefers_rollback())
+    }
+
+    fn journal_mode_policy(&self, is_nfs: bool) -> JournalModePolicy {
+        if !is_nfs {
+            JournalModePolicy::InitializeWal
+        } else if self.enforce_delete_on_nfs {
+            JournalModePolicy::RequireDelete
+        } else {
+            JournalModePolicy::InitializeDelete
+        }
+    }
+
     pub(crate) async fn logs_are_on_nfs(&self) -> anyhow::Result<bool> {
         probe_nfs(self.logs_home(), &self.logs_is_nfs).await
     }
@@ -442,92 +459,62 @@ impl SqliteConfig {
             RuntimeDbInitError::new(spec.label, "open", path.as_path(), source)
         })?;
         let started = Instant::now();
-        let migrate_result = async {
-            if matches!(spec.kind, DbKind::State) {
-                repair_legacy_recency_migration_version(&pool, migrator).await?;
+        // SQLx's SQLite migration lock is a no-op. Keep version checks and changes in
+        // one transaction, retrying from a fresh snapshot after a concurrent migration.
+        // A current schema needs only a read lock, including when opened on NFS.
+        let migrate_result = retry_on_busy(|| async {
+            let mut transaction = pool.begin().await?;
+            if let Err(error) = run_migrations(&mut transaction, migrator, spec.kind).await {
+                transaction.rollback().await?;
+                return Err(error.into());
             }
-            // SQLx's SQLite migration lock is a no-op. Keep version checks and changes in
-            // one transaction, retrying from a fresh snapshot after a concurrent migration.
-            // A current schema needs only a read lock, including when opened on NFS.
-            // Fork (checksum family, tickets 29/31/35): on `VersionMismatch`, run the
-            // family drift detection / EOL repair first, then retry the same wrapped
-            // migration once before giving up.
-            let migration = || async {
-                let result = retry_on_busy(|| async {
-                    let mut transaction = pool.begin().await?;
-                    if let Err(error) = migrator
-                        .run_direct(/*target*/ None, &mut *transaction, /*skip*/ false)
-                        .await
-                    {
-                        transaction.rollback().await?;
-                        return Err(error.into());
-                    }
-                    transaction.commit().await.map_err(anyhow::Error::from)
-                })
-                .await;
-                match &result {
-                    Err(error)
-                        if matches!(
-                            error.downcast_ref::<MigrateError>(),
-                            Some(MigrateError::VersionMismatch(_))
-                        ) => {}
-                    _ => return result,
-                }
+            transaction.commit().await.map_err(anyhow::Error::from)
+        })
+        .await;
+        // Fork (checksum family, tickets 29/31/35): on `VersionMismatch` (i.e. a
+        // genuine checksum drift that upstream's `run_migrations` EOL tolerance
+        // could not bridge), run the family drift detection / EOL repair first,
+        // then retry the same wrapped migration once before giving up. The
+        // maintained-family knob (ticket 35) keeps `auto` read-only.
+        let migrate_result = match &migrate_result {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<MigrateError>(),
+                    Some(MigrateError::VersionMismatch(_))
+                ) =>
+            {
                 let binary_family = embedded_binary_family(migrator);
                 if self.maintained_checksum_family.is_none() {
-                    // Ticket 35 (A-021/A-022/A-023): default `auto` follows
-                    // the embedded (official platform) family and rewrites
-                    // nothing. A pure family drift fails loudly with both
-                    // families and the explicit repair command; anything the
-                    // read-only probe cannot certify as EOL-only keeps
-                    // sqlx's own VersionMismatch error verbatim.
                     let drift = detect_checksum_family_drift(&pool, migrator, binary_family)
                         .await
                         .unwrap_or(None);
-                    return match drift {
-                        Some(drift) => {
-                            let fingerprint = drift.fingerprint();
-                            maybe_show_family_notice(
-                                self.home(),
-                                &fingerprint,
-                                &drift.notice_text(),
-                            );
-                            Err(anyhow::anyhow!(drift.guidance()))
-                        }
-                        None => {
-                            let error = match result {
-                                Err(error) => error,
-                                Ok(()) => {
-                                    anyhow::bail!("checksum family probe returned unexpectedly")
-                                }
-                            };
-                            Err(error)
-                        }
-                    };
-                }
-                // Ticket 31 explicit opt-in (crlf/lf): when every applied
-                // checksum is a pure line-ending image of the embedded SQL
-                // and the schema still matches, rewrite the stored checksums
-                // into the embedded family in one transaction, retry the
-                // migration, then land the history in the configured family
-                // below. Anything else keeps failing loudly.
-                repair_eol_checksum_family(&pool, migrator, binary_family).await?;
-                retry_on_busy(|| async {
-                    let mut transaction = pool.begin().await?;
-                    if let Err(error) = migrator
-                        .run_direct(/*target*/ None, &mut *transaction, /*skip*/ false)
-                        .await
-                    {
-                        transaction.rollback().await?;
-                        return Err(error.into());
+                    if let Some(drift) = drift {
+                        let fingerprint = drift.fingerprint();
+                        maybe_show_family_notice(self.home(), &fingerprint, &drift.notice_text());
+                        return Err(anyhow::anyhow!(drift.guidance()).into());
                     }
-                    transaction.commit().await.map_err(anyhow::Error::from)
-                })
-                .await
-            };
-            migration().await
-        }
-        .await;
+                    // Drift probe could not certify an EOL-only drift: keep
+                    // sqlx's own VersionMismatch error verbatim.
+                    migrate_result
+                } else {
+                    // Ticket 31 explicit opt-in (crlf/lf): rewrite the stored
+                    // checksums into the embedded family, then retry once.
+                    repair_eol_checksum_family(&pool, migrator, binary_family).await?;
+                    retry_on_busy(|| async {
+                        let mut transaction = pool.begin().await?;
+                        if let Err(error) =
+                            run_migrations(&mut transaction, migrator, spec.kind).await
+                        {
+                            transaction.rollback().await?;
+                            return Err(error.into());
+                        }
+                        transaction.commit().await.map_err(anyhow::Error::from)
+                    })
+                    .await
+                }
+            }
+            _ => migrate_result,
+        };
         telemetry::record_init_result(
             telemetry_override,
             spec.kind,
@@ -593,7 +580,17 @@ impl SqliteConfig {
         .await
     }
 
-    async fn open_read_write_pool_with_spec(
+    // Share SQLite setup and recovery between the runtime and standalone database owners.
+    fn open_read_write_pool_with_spec<'a>(
+        &'a self,
+        path: &'a Path,
+        recover_spec: Option<RuntimeDbSpec>,
+        telemetry_override: Option<&'a dyn DbTelemetry>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<SqlitePool>> + Send + 'a>> {
+        Box::pin(self.open_pool_inner(path, recover_spec, telemetry_override))
+    }
+
+    async fn open_pool_inner(
         &self,
         path: &Path,
         recover_spec: Option<RuntimeDbSpec>,
@@ -613,24 +610,17 @@ impl SqliteConfig {
         };
         // Keep the migration lock through pool initialization so another managed startup
         // cannot open the old inode or initialize a database during cutover.
-        let migration = if self.enforce_delete_on_nfs && is_nfs {
+        let journal_mode_policy = self.journal_mode_policy(is_nfs);
+        let _migration = if journal_mode_policy == JournalModePolicy::RequireDelete {
             Some(nfs::prepare_database(self, path).await?)
         } else {
             None
-        };
-        let journal_mode_policy = if migration.is_some() {
-            JournalModePolicy::RequireDelete
-        } else if is_nfs {
-            JournalModePolicy::InitializeDelete
-        } else {
-            JournalModePolicy::InitializeWal
         };
         let recovery = recover_spec.map_or(RecoveryMode::Unavailable, |spec| spec.recovery);
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
             .synchronous(SqliteSynchronous::Normal)
-            .busy_timeout(DEFAULT_BUSY_TIMEOUT)
             .log_statements(LevelFilter::Off);
         // Each failed attempt closes its pool before initialization is retried.
         let connect = || async {
