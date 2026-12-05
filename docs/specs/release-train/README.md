@@ -87,6 +87,9 @@
 | `codex-rs/core/src/session/turn.rs` | fork 的 `take_preempted_history()` 装配块（ADR-0013/0015 preempt seam）保留；上游中断处理改动并入周边 |
 | `codex-rs/core/src/tasks/mod.rs` | fork 的 `turn_history_marker` 双 guidance 调用（`INTERRUPTED_GUIDANCE` + `INTERRUPTED_DEVELOPER_GUIDANCE`）保留；上游签名/参数变化并入 |
 | `codex-rs/app-server-protocol/schema/precomputed/app-server-exports-*.json.zst` | 生成物：整份取上游后跑 `just write-app-server-schema` 重生成；必须断言无 fork 独有导出项丢失（对照 fork 独有路径清单），缺失即停。0.173.0 格执行时 WebSearchProvider.ts 缺失经核为上游 span 自行移除（上游 0.173.0 tag 同样缺失），非 fork 内容丢失 |
+| `codex-rs/app-server/src/request_processors.rs` | 采纳上游 `apply_thread_view_settings` 重构；fork 的 `daybreak_program_propagation_enrolled` 登记语义挂到新 helper 调用旁（0.174.0 格维护者裁决 (a)） |
+| `codex-rs/app-server/src/request_processors/thread_enrichment.rs` | 取上游 `thread_view_settings()` + `apply_thread_view_settings` 重构；fork 的 `apply_live_thread_settings` 语义并入 helper 调用侧（0.174.0 格维护者裁决 (a)） |
+| `codex-rs/app-server/src/request_processors/thread_summary.rs` | 测试 helper 拆分取上游；若上游 tag 版本仍需 `summary_to_thread` 则按上游形态保留（0.174.0 格维护者裁决 (a)） |
 
 白名单是活表：新增冲突文件必须经人确认后入表，不得由执行者自行判断。
 
