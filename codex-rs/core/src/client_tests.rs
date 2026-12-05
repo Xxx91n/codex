@@ -1,4 +1,3 @@
-use super::AnthropicUpstreamKind;
 #[path = "client_runtime_auth_tests.rs"]
 mod runtime_auth_tests;
 
@@ -7,9 +6,7 @@ use super::ModelClient;
 use super::NonIncrementalReason;
 use super::PendingUnauthorizedRetry;
 use super::Prompt;
-use super::ThinkingEmission;
 use super::UnauthorizedRecoveryExecution;
-use super::UnsignedReplay;
 use super::X_CODEX_INSTALLATION_ID_HEADER;
 use super::X_CODEX_PARENT_THREAD_ID_HEADER;
 use super::X_CODEX_TURN_METADATA_HEADER;
@@ -20,6 +17,9 @@ use super::thinking_400_recovery_class;
 use crate::AttestationContext;
 use crate::AttestationProvider;
 use crate::GenerateAttestationFuture;
+use crate::client::ThinkingEmission;
+use crate::client::UnsignedReplay;
+use crate::client::wire::anthropic::AnthropicUpstreamKind;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::test_support::TestCodexResponsesRequestKind;
 use crate::test_support::responses_metadata as test_responses_metadata;
@@ -57,7 +57,6 @@ use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ExecutedToolCall;
 use codex_protocol::models::FunctionCallOutputPayload;
-use codex_protocol::models::ImageReference;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::models::ToolResultMetadata;
@@ -584,7 +583,7 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
     for id in ["first", "second"] {
         let call = ToolCall {
             tool_name: codex_tools::ToolName::plain("mcp__apps__read"),
-            call_id: id.to_string(),
+            call_id: id.into(),
             payload: ToolPayload::Function {
                 arguments: json!({"query": id}).to_string(),
             },
@@ -2437,7 +2436,6 @@ async fn realtime_call_preserves_captured_account_binding(change: RealtimeCreden
                 event_parser: codex_api::RealtimeEventParser::V1,
                 session_mode: codex_api::RealtimeSessionMode::Conversational,
                 output_modality: codex_protocol::protocol::RealtimeOutputModality::Audio,
-                voice: Some(codex_protocol::protocol::RealtimeVoice::Cove),
             },
             http::HeaderMap::new(),
             Some(api_provider),
@@ -2770,7 +2768,6 @@ async fn realtime_custom_call_keeps_selected_key_for_openai_sideband(mode: Runti
                 event_parser: codex_api::RealtimeEventParser::V1,
                 session_mode: codex_api::RealtimeSessionMode::Conversational,
                 output_modality: codex_protocol::protocol::RealtimeOutputModality::Audio,
-                voice: Some(codex_protocol::protocol::RealtimeVoice::Cove),
             },
             http::HeaderMap::new(),
             Some(call_provider),
@@ -3096,6 +3093,7 @@ fn build_messages_messages_serializes_tool_roundtrip_items() {
 #[test]
 fn build_messages_messages_emits_image_blocks_and_replays_thinking_with_signature() {
     use codex_protocol::models::ContentItem;
+    use codex_protocol::models::ImageReference;
     use codex_protocol::models::ReasoningItemContent;
     use codex_protocol::models::ResponseItem;
 
@@ -4073,7 +4071,6 @@ fn thinking_replay_upstream_kind_classifies_by_host() {
 async fn inference_tools_changes_follow_full_specs_across_turns() {
     let client = test_model_client(SessionSource::Cli);
     let telemetry = test_session_telemetry();
-    let model_info = test_model_info();
     let alpha = ResponsesApiTool {
         name: "alpha".into(),
         description: "Original".into(),
@@ -4105,7 +4102,7 @@ async fn inference_tools_changes_follow_full_specs_across_turns() {
     .enumerate()
     {
         if index == 4 {
-            session.try_switch_fallback_transport(&telemetry, &model_info);
+            session.try_switch_fallback_transport(&telemetry, &CodexErr::Timeout);
             drop(session);
             session = client.new_session();
         }
