@@ -17,6 +17,9 @@ use super::thinking_400_recovery_class;
 use crate::AttestationContext;
 use crate::AttestationProvider;
 use crate::GenerateAttestationFuture;
+use crate::client::ThinkingEmission;
+use crate::client::UnsignedReplay;
+use crate::client::wire::anthropic::AnthropicUpstreamKind;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::test_support::TestCodexResponsesRequestKind;
 use crate::test_support::responses_metadata as test_responses_metadata;
@@ -2903,12 +2906,14 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
             rx_event,
             upstream_request_id: None,
             interrupt: None,
+            preempt: None,
         },
         telemetry: test_session_telemetry(),
         trace: attempt,
         client: Arc::clone(&test_model_client(SessionSource::Cli).state),
         interceptors: vec![Box::new(ReplaceOutput)],
         continuation: Some(last_response_tx),
+        preempt_reconciler: None,
     }
     .into_raw_stream()?;
     let mut delivered = Vec::new();
@@ -3088,6 +3093,7 @@ fn build_messages_messages_serializes_tool_roundtrip_items() {
 #[test]
 fn build_messages_messages_emits_image_blocks_and_replays_thinking_with_signature() {
     use codex_protocol::models::ContentItem;
+    use codex_protocol::models::ImageReference;
     use codex_protocol::models::ReasoningItemContent;
     use codex_protocol::models::ResponseItem;
 

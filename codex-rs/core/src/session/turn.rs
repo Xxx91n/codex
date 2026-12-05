@@ -3418,6 +3418,7 @@ async fn try_run_sampling_request(
                     break Ok(SamplingRequestResult {
                         needs_follow_up: true,
                         mailbox_preempted: false,
+                        worker_self_stop: false,
                         last_agent_message,
                     });
                 }

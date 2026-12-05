@@ -827,6 +827,7 @@ mod thread_processor_behavior_tests {
             anthropic_thinking_budget: None,
 
             anthropic_prompt_caching: None,
+            anthropic_adaptive_thinking: false,
             name: "session".to_string(),
             base_url: Some("http://127.0.0.1:8061/api/codex".to_string()),
             model_catalog_url: None,
