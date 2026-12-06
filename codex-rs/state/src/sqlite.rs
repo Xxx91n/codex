@@ -491,7 +491,7 @@ impl SqliteConfig {
                     if let Some(drift) = drift {
                         let fingerprint = drift.fingerprint();
                         maybe_show_family_notice(self.home(), &fingerprint, &drift.notice_text());
-                        return Err(anyhow::anyhow!(drift.guidance()).into());
+                        return Err(anyhow::anyhow!(drift.guidance()));
                     }
                     // Drift probe could not certify an EOL-only drift: keep
                     // sqlx's own VersionMismatch error verbatim.
