@@ -459,6 +459,23 @@ impl SqliteConfig {
             RuntimeDbInitError::new(spec.label, "open", path.as_path(), source)
         })?;
         let started = Instant::now();
+        // Fork ticket 35 / ADR-0011: `auto` never rewrites migration checksums.
+        // Upstream's `run_migrations` silently bridges a pure EOL-only
+        // (LF<->CRLF) family drift, which would let a drifted database start
+        // without the documented fail-loud diagnosis. Probe the family first so
+        // `auto` keeps the read-only contract; genuine drift (a checksum that
+        // matches neither image) falls through to sqlx's own VersionMismatch.
+        if self.maintained_checksum_family.is_none() {
+            let binary_family = embedded_binary_family(migrator);
+            if let Some(drift) = detect_checksum_family_drift(&pool, migrator, binary_family)
+                .await
+                .unwrap_or(None)
+            {
+                let fingerprint = drift.fingerprint();
+                maybe_show_family_notice(self.home(), &fingerprint, &drift.notice_text());
+                return Err(anyhow::anyhow!(drift.guidance()));
+            }
+        }
         // SQLx's SQLite migration lock is a no-op. Keep version checks and changes in
         // one transaction, retrying from a fresh snapshot after a concurrent migration.
         // A current schema needs only a read lock, including when opened on NFS.
@@ -471,11 +488,12 @@ impl SqliteConfig {
             transaction.commit().await.map_err(anyhow::Error::from)
         })
         .await;
-        // Fork (checksum family, tickets 29/31/35): on `VersionMismatch` (i.e. a
-        // genuine checksum drift that upstream's `run_migrations` EOL tolerance
-        // could not bridge), run the family drift detection / EOL repair first,
-        // then retry the same wrapped migration once before giving up. The
-        // maintained-family knob (ticket 35) keeps `auto` read-only.
+        // Fork (checksum family, ticket 31): with an explicit maintenance family,
+        // a VersionMismatch (checksum drift upstream's EOL tolerance could not
+        // bridge) triggers a repair of the stored checksums into the embedded
+        // family, then one retry. `auto` never repairs: it already failed loud
+        // above when the drift was EOL-shaped, and keeps sqlx's own
+        // VersionMismatch for genuine drift/tampering.
         let migrate_result = match &migrate_result {
             Err(error)
                 if matches!(
@@ -485,16 +503,9 @@ impl SqliteConfig {
             {
                 let binary_family = embedded_binary_family(migrator);
                 if self.maintained_checksum_family.is_none() {
-                    let drift = detect_checksum_family_drift(&pool, migrator, binary_family)
-                        .await
-                        .unwrap_or(None);
-                    if let Some(drift) = drift {
-                        let fingerprint = drift.fingerprint();
-                        maybe_show_family_notice(self.home(), &fingerprint, &drift.notice_text());
-                        return Err(anyhow::anyhow!(drift.guidance()));
-                    }
-                    // Drift probe could not certify an EOL-only drift: keep
-                    // sqlx's own VersionMismatch error verbatim.
+                    // `auto` already probed the family before migrating; a
+                    // VersionMismatch here is genuine drift/tampering, so keep
+                    // sqlx's own error verbatim.
                     migrate_result
                 } else {
                     // Ticket 31 explicit opt-in (crlf/lf): rewrite the stored
