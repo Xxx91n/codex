@@ -1356,6 +1356,9 @@ async fn dispatch_resolves_chat_wire_qualified_names_to_namespaced_handlers() ->
         other => panic!("expected function call output, got {other:?}"),
     }
 
+    Ok(())
+}
+
 struct CancelledPatchHook {
     started: tokio::sync::Notify,
     stopped: tokio_util::sync::CancellationToken,
