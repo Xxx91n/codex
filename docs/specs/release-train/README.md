@@ -74,6 +74,7 @@
 | `codex-rs/core/src/tools/registry.rs` | namespace 限定名回环保留 |
 | `codex-rs/core/src/tools/spec_plan.rs` | tool_search 仅 Responses 的判据保留 |
 | `codex-rs/codex-api/src/lib.rs` | 导出行取并集：`PreemptHandle`（fork）与 `PromptCacheOptions`（上游）同时保留，按字母序 |
+| `codex-rs/core/src/tools/registry_tests.rs` | 测试取并集：fork 的 chat-wire namespace fallback 测试（ticket 26）与上游新增 hook/cancellation 测试同时保留（0.175.0 格维护者「直接开工」裁决） |
 | `codex-rs/core/src/client.rs` | `map_response_stream` 用上游签名（`client: &ModelClientState`，provider / item_id_generator 由 client 派生），保留 fork 的 `(ResponseStream, Receiver<LastResponse>)` 返回与 preempt 装配；冲突调用写 `client, Some(last_response_tx)` |
 | `codex-rs/model-provider/src/models_endpoint.rs` | 取上游拆分 `#[path = "models_endpoint_tests.rs"] mod tests;`，删除 fork 内联副本；fork 的 3 个 anthropic 字段并入 `models_endpoint_tests.rs::provider_info_with_command_auth` |
 | `codex-rs/model-provider/src/provider.rs` | 保留 fork 的 `RemoteCompactionSupport` 导入与 `capabilities()` 非 Responses 降级；`models_manager_with_cache` 取上游 `ModelCatalogSettings::with_cache`；测试取上游 `provider_tests.rs` 拆分，fork 的 5 处 anthropic 字段与 `capabilities_remote_compaction_follows_wire_api` 迁入该文件 |
