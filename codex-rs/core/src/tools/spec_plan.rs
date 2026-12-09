@@ -11,9 +11,11 @@ use crate::tools::handlers::CodeModeExecuteHandler;
 use crate::tools::handlers::CodeModeWaitHandler;
 use crate::tools::handlers::CurrentTimeHandler;
 use crate::tools::handlers::DynamicToolHandler;
+use crate::tools::handlers::ENVIRONMENT_ID_DESCRIPTION;
 use crate::tools::handlers::ExecCommandHandler;
 use crate::tools::handlers::ExecCommandHandlerOptions;
 use crate::tools::handlers::GetContextRemainingHandler;
+use crate::tools::handlers::LEGACY_ENVIRONMENT_ID_DESCRIPTION;
 use crate::tools::handlers::ListAvailablePluginsToInstallHandler;
 use crate::tools::handlers::ListMcpResourceTemplatesHandler;
 use crate::tools::handlers::ListMcpResourcesHandler;
@@ -116,6 +118,21 @@ struct CoreToolPlanContext<'a> {
     wait_for_environment_tool_config: Option<&'a Arc<crate::WaitForEnvironmentToolConfig>>,
     default_agent_type_description: &'a str,
     wait_agent_timeouts: WaitAgentTimeoutOptions,
+}
+
+impl CoreToolPlanContext<'_> {
+    fn executor_environment_id_description(&self) -> Option<&'static str> {
+        let features = self.turn_context.config.features.get();
+        if features.enabled(Feature::PerEnvironmentContext) {
+            return Some(ENVIRONMENT_ID_DESCRIPTION);
+        }
+        // Preserve the legacy tool schema for existing context windows.
+        matches!(
+            tool_environment_mode(self.environments),
+            ToolEnvironmentMode::Multiple
+        )
+        .then_some(LEGACY_ENVIRONMENT_ID_DESCRIPTION)
+    }
 }
 
 #[instrument(level = "trace", skip_all)]
@@ -544,7 +561,7 @@ pub(crate) fn finalize_tool_router(
         .filter(|info| !info.is_empty());
     let child_management_tools = required_child_management_tool_names(turn_context, model_info);
 
-    Ok(ToolRouter::from_parts(
+    let router = ToolRouter::from_parts(
         registry,
         model_visible_specs,
         tool_mode,
@@ -552,7 +569,29 @@ pub(crate) fn finalize_tool_router(
         exec_definitions,
         tool_namespaces_info,
         &child_management_tools,
-    ))
+    );
+    // A worker cannot fall back to a final answer. Check its tools after policy
+    // and Code Mode filtering, including on resume. It need not manage children.
+    let agents = &turn_context.config.multi_agent_v2;
+    if turn_context.multi_agent_version == MultiAgentVersion::V3
+        && turn_context.session_source.get_agent_path().is_some()
+        && !agents.disable_native_tools
+    {
+        for name in ["send_message", "stop_agent"] {
+            let tool = ToolName::new(agents.tool_namespace.clone(), name);
+            if !router.exposes_tool(&tool)
+                || !router
+                    .registered_tool(&tool)
+                    .is_some_and(|tool| tool.is_trusted)
+            {
+                return Err(CodexErrorDetails::InvalidRequest(format!(
+                    "V3 worker needs {tool}. Check the model and tool policy."
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(router)
 }
 
 fn apply_direct_model_only_namespace_overrides(
@@ -739,6 +778,13 @@ fn multi_agent_v2_enabled(turn_context: &TurnContext) -> bool {
     turn_context.multi_agent_version.uses_v2_runtime()
 }
 
+fn model_allows_delegation(turn_context: &TurnContext, model_info: &ModelInfo) -> bool {
+    turn_context.session_source.get_agent_path().is_none()
+        || model_info
+            .multi_agent_version
+            .is_some_and(MultiAgentVersion::uses_v2_runtime)
+}
+
 fn collab_tools_enabled(turn_context: &TurnContext, model_info: &ModelInfo) -> bool {
     match turn_context.multi_agent_version {
         MultiAgentVersion::Disabled => false,
@@ -746,12 +792,15 @@ fn collab_tools_enabled(turn_context: &TurnContext, model_info: &ModelInfo) -> b
             next_thread_spawn_depth(&turn_context.session_source),
             turn_context.config.agent_max_depth,
         ),
-        MultiAgentVersion::V2 | MultiAgentVersion::V3 => {
+        MultiAgentVersion::V2 => {
+            !turn_context.config.multi_agent_v2.disable_native_tools
+                && model_allows_delegation(turn_context, model_info)
+        }
+        MultiAgentVersion::V3 => {
+            // Even workers without delegation support need to report results and stop themselves.
             !turn_context.config.multi_agent_v2.disable_native_tools
                 && (turn_context.session_source.get_agent_path().is_none()
-                    || model_info
-                        .multi_agent_version
-                        .is_some_and(MultiAgentVersion::uses_v2_runtime))
+                    || model_info.multi_agent_version != Some(MultiAgentVersion::Disabled))
         }
     }
 }
@@ -772,11 +821,7 @@ fn required_child_management_tool_names(
         ),
         MultiAgentVersion::V3 => (
             turn_context.config.multi_agent_v2.tool_namespace.as_deref(),
-            if turn_context.config.multi_agent_v2.disable_direct_message {
-                &["stop_agent", "list_agents"]
-            } else {
-                &["send_message", "stop_agent", "list_agents"]
-            },
+            &["send_message", "stop_agent", "list_agents"],
         ),
         MultiAgentVersion::V2 => (
             turn_context.config.multi_agent_v2.tool_namespace.as_deref(),
@@ -1001,15 +1046,16 @@ fn register_code_mode_executors(
                 }
                 deferred_exec_prompt_tool_specs.push(Arc::clone(&spec));
             }
-        } else {
+        } else if !is_directly_visible(turn_context, model_info, tool) {
+            // In mixed mode, direct tools already carry their JavaScript declarations.
             exec_prompt_tool_specs.push(spec.as_ref().clone());
         }
         code_mode_nested_tool_specs.push((spec, cached_runtime));
     }
 
-    let deferred_tool_discovery = if exec_prompt_tool_specs
+    let deferred_tool_discovery = if code_mode_nested_tool_specs
         .iter()
-        .any(|spec| matches!(spec, ToolSpec::ToolSearch { .. }))
+        .any(|(spec, _)| matches!(spec.as_ref(), ToolSpec::ToolSearch { .. }))
     {
         codex_code_mode::DeferredToolDiscovery::RankedSearch
     } else {
@@ -1027,9 +1073,7 @@ fn register_code_mode_executors(
         code_mode_input_schema_max_bytes,
     );
     let model_messages = ResolvedModelMessages::from_model(model_info);
-    if tool_mode == ToolMode::CodeModeOnly {
-        indirect_prefixes.apply_exec_prompt(&mut enabled_tools, &mut namespace_descriptions);
-    }
+    indirect_prefixes.apply_exec_prompt(&mut enabled_tools, &mut namespace_descriptions);
     enabled_tools
         .sort_by(|left, right| compare_code_mode_tools(left, right, &namespace_descriptions));
     let image_detail_visibility =
@@ -1043,7 +1087,10 @@ fn register_code_mode_executors(
         && features.enabled(Feature::IncrementalTools)
         && features.enabled(Feature::IncrementalExecTools)
         && tool_mode == ToolMode::CodeModeOnly;
-    let catalog_format = if features.enabled(Feature::CodeModeAllToolsSchema) {
+    let catalog_format = if model_info
+        .code_mode_all_tools_schema
+        .unwrap_or_else(|| features.enabled(Feature::CodeModeAllToolsSchema))
+    {
         codex_code_mode::ToolCatalogFormat::Structured
     } else {
         codex_code_mode::ToolCatalogFormat::Legacy
@@ -1193,6 +1240,7 @@ fn tool_environment_mode(environments: &TurnEnvironmentSnapshot) -> ToolEnvironm
 }
 
 fn should_include_windows_shell_guidance(environments: &TurnEnvironmentSnapshot) -> bool {
+    // TODO(anp): Give shell guidance per environment without changing the tool declaration.
     let mut environments = environments.turn_environments();
     let Some(environment) = environments.next() else {
         return false;
@@ -1215,7 +1263,6 @@ fn should_include_windows_shell_guidance(environments: &TurnEnvironmentSnapshot)
 fn add_shell_tools(context: &CoreToolPlanContext<'_>, registry: &mut ToolRegistry) {
     let turn_context = context.turn_context;
     let features = turn_context.config.features.get();
-    let environment_mode = tool_environment_mode(context.environments);
     if !features.enabled(Feature::ShellTool)
         || matches!(context.model_info.shell_type, ConfigShellToolType::Disabled)
     {
@@ -1227,11 +1274,10 @@ fn add_shell_tools(context: &CoreToolPlanContext<'_>, registry: &mut ToolRegistr
     }
     let exec_permission_approvals_enabled = features.enabled(Feature::ExecPermissionApprovals)
         && context.tool_policy.expose_additional_permissions;
-    let include_environment_id = matches!(environment_mode, ToolEnvironmentMode::Multiple);
     let options = ExecCommandHandlerOptions {
         allow_tty: features.enabled(Feature::UnifiedExecTty),
         exec_permission_approvals_enabled,
-        include_environment_id,
+        environment_id_description: context.executor_environment_id_description(),
         include_windows_shell_guidance: should_include_windows_shell_guidance(context.environments),
         has_powershell: context.environments.turn_environments().any(|environment| {
             environment
@@ -1279,6 +1325,7 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
     let turn_context = context.turn_context;
     let features = turn_context.config.features.get();
     let environment_mode = tool_environment_mode(context.environments);
+    let model_messages = ResolvedModelMessages::from_model(context.model_info);
 
     if turn_context.config.update_plan_enabled {
         registry.add(PlanHandler);
@@ -1319,7 +1366,6 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
                 )
             })
     {
-        let model_messages = ResolvedModelMessages::from_model(context.model_info);
         registry.add_with_exposure(
             RequestUserInputAsyncHandler {
                 description: model_messages
@@ -1348,15 +1394,19 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
         } else {
             ToolExposure::DirectModelOnly
         };
-        registry.add_with_exposure(SendMessageToUserAsyncHandler, exposure);
+        registry.add_with_exposure(
+            SendMessageToUserAsyncHandler::new(model_messages.send_message_to_user_async()),
+            exposure,
+        );
     }
 
     if features.enabled(Feature::RequestPermissionsTool) {
-        registry.add(RequestPermissionsHandler);
+        registry.add(RequestPermissionsHandler {
+            per_environment_context: features.enabled(Feature::PerEnvironmentContext),
+        });
     }
 
     if features.enabled(Feature::TokenBudget) {
-        let model_messages = ResolvedModelMessages::from_model(context.model_info);
         let messages = model_messages.context_management();
         registry.add_with_exposure(
             NewContextWindowHandler::new(
@@ -1428,7 +1478,6 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
     }
 
     if features.enabled(Feature::ViewImage) {
-        let include_environment_id = matches!(environment_mode, ToolEnvironmentMode::Multiple);
         registry.add(ViewImageHandler::new(ViewImageToolOptions {
             can_request_original_image_detail: can_request_original_image_detail(
                 context.model_info,
@@ -1437,7 +1486,7 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
                 &turn_context.config.features,
                 context.model_info,
             ),
-            include_environment_id,
+            environment_id_description: context.executor_environment_id_description(),
         }));
     }
 }
@@ -1452,8 +1501,30 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
             .expose_spawn_agent_service_tier;
         if multi_agent_v2_enabled(turn_context) {
             let model_messages = ResolvedModelMessages::from_model(context.model_info);
-            let spawn_agent_description =
-                model_messages.multi_agent_tool_description_override("spawn_agent");
+            let v3 = turn_context.multi_agent_version == MultiAgentVersion::V3;
+            // The catalog's V2 descriptions promise automatic results and queue-only messages.
+            // V3 shares argument schemas, but selects descriptions for its own delivery rules.
+            let description = |tool_name| {
+                let catalog = model_messages.multi_agent_tool_description_override(tool_name);
+                if !v3
+                    || (context.model_info.multi_agent_version == Some(MultiAgentVersion::V3)
+                        && catalog.is_some())
+                {
+                    return catalog;
+                }
+                match tool_name {
+                    "spawn_agent" => Some(
+                        "Spawn a worker to handle the specified task. Its canonical path is your path followed by its task name. Workers report results using send_message. Use fork_turns to choose how much history they inherit.",
+                    ),
+                    "send_message" => Some(
+                        "Send a message to an agent. An idle worker starts a new turn in its existing conversation. Messages to /root follow its wake policy.",
+                    ),
+                    "wait_agent" => Some(
+                        "Wait for a message or a failure notification. The wait also ends on new user input or timeout. Reports which event ended the wait. Workers send their results with send_message.",
+                    ),
+                    _ => catalog,
+                }
+            };
             let tools_in_code_mode = context
                 .model_info
                 .multi_agent_tools_in_code_mode
@@ -1472,12 +1543,12 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
             } else {
                 NativeReview::Disabled
             };
-            let agent_type_description =
-                agent_type_description(turn_context, context.default_agent_type_description);
-            let hide_spawn_agent_metadata =
-                turn_context.config.multi_agent_v2.hide_spawn_agent_metadata;
-            registry.register_trusted_with_native_review(
-                multi_agent_v2_handler(
+            if model_allows_delegation(turn_context, context.model_info) {
+                let agent_type_description =
+                    agent_type_description(turn_context, context.default_agent_type_description);
+                let hide_spawn_agent_metadata =
+                    turn_context.config.multi_agent_v2.hide_spawn_agent_metadata;
+                let spawn = multi_agent_v2_handler(
                     SpawnAgentHandlerV2::new(
                         SpawnAgentToolOptions {
                             available_models: turn_context.available_models.clone(),
@@ -1500,31 +1571,22 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                                 .usage_hint_text
                                 .clone(),
                         },
-                        spawn_agent_description.map(str::to_owned),
+                        description("spawn_agent").map(str::to_owned),
                     ),
                     tool_namespace,
                     // Spawn composes the selected description with inheritance and usage guidance.
                     /*description_override*/
                     None,
                     model_messages.multi_agent_tool_parameters_override("spawn_agent"),
-                ),
-                exposure,
-                native_review,
-            );
-            if !turn_context.config.multi_agent_v2.disable_direct_message {
-                let v3 = turn_context.multi_agent_version == MultiAgentVersion::V3;
-                let send_message_description = if v3 {
-                    Some(
-                        "Send a message to an agent. An idle worker starts a new turn in its existing conversation. Messages to /root follow its wake policy.",
-                    )
-                } else {
-                    model_messages.multi_agent_tool_description_override("send_message")
-                };
+                );
+                registry.register_trusted_with_native_review(spawn, exposure, native_review);
+            }
+            if v3 || !turn_context.config.multi_agent_v2.disable_direct_message {
                 registry.register_trusted_with_native_review(
                     multi_agent_v2_handler(
                         SendMessageHandlerV2,
                         tool_namespace,
-                        send_message_description,
+                        description("send_message"),
                         model_messages.multi_agent_tool_parameters_override("send_message"),
                     ),
                     exposure,
@@ -1548,13 +1610,13 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                     multi_agent_v2_handler(
                         WaitAgentHandlerV2::new(context.wait_agent_timeouts),
                         tool_namespace,
-                        model_messages.multi_agent_tool_description_override("wait_agent"),
+                        description("wait_agent"),
                         model_messages.multi_agent_tool_parameters_override("wait_agent"),
                     ),
                     exposure,
                 );
             }
-            let stop = if turn_context.multi_agent_version == MultiAgentVersion::V3 {
+            let stop = if v3 {
                 StopAgentHandler
             } else {
                 InterruptAgentHandler

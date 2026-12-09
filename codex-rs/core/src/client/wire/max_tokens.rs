@@ -122,6 +122,7 @@ mod tests {
             guardian: None,
             supports_experimental_context: false,
             max_output_tokens,
+            code_mode_all_tools_schema: None,
         }
     }
 
