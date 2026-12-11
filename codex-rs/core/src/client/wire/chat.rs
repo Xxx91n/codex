@@ -129,6 +129,7 @@ impl ModelClientSession {
                         // The handle only means something paired with this wire's
                         // own reconciler (ADR-0013); `deliver` assembles the seam.
                         preempt_reconciler: Some(reconcile_preempted),
+                        wait_for_output: false,
                     };
                     return Ok(opened);
                 }
