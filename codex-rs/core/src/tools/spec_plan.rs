@@ -133,7 +133,9 @@ impl CoreToolPlanContext<'_> {
         let mode = effective_tool_mode(self.turn_context, self.model_info);
         if exec_enabled(mode, registry) && !is_excluded_from_code_mode(self.turn_context, name) {
             ToolExposure::Deferred
-        } else if mode != ToolMode::CodeModeOnly && tool_search_enabled(self.model_info, registry) {
+        } else if mode != ToolMode::CodeModeOnly
+            && tool_search_enabled(self.turn_context, self.model_info, registry)
+        {
             ToolExposure::DeferredModelOnly
         } else {
             ToolExposure::DirectModelOnly
@@ -501,7 +503,7 @@ pub(crate) fn finalize_tool_router(
     // Fork (tri-wire-api): deferred tool loading is a Responses-wire surface;
     // Chat / Anthropic wires expose MCP tools as direct flat-listed functions.
     let search_exposure = if search_tool_enabled(turn_context, model_info)
-        && tool_search_enabled(model_info, &registry)
+        && tool_search_enabled(turn_context, model_info, &registry)
         && registry.entries().any(|tool| {
             tool.runtime.tool_name() != tool_search_name
                 && tool.exposure.is_deferred()
@@ -1102,8 +1104,16 @@ fn exec_enabled(mode: ToolMode, registry: &ToolRegistry) -> bool {
             .allows(&ToolName::plain(codex_code_mode::PUBLIC_TOOL_NAME))
 }
 
-fn tool_search_enabled(model: &ModelInfo, registry: &ToolRegistry) -> bool {
-    model.supports_search_tool
+fn tool_search_enabled(
+    turn_context: &TurnContext,
+    model: &ModelInfo,
+    registry: &ToolRegistry,
+) -> bool {
+    // Fork (tri-wire-api): deferred tool loading is a Responses-wire surface.
+    // On Chat / Anthropic wires, MCP tools must be exposed as direct
+    // flat-listed functions because the wire has no lazy-loading protocol.
+    turn_context.provider.info().wire_api == WireApi::Responses
+        && model.supports_search_tool
         && registry
             .tool_policy
             .allows(&ToolName::plain(TOOL_SEARCH_TOOL_NAME))
@@ -1534,7 +1544,7 @@ fn add_core_utility_tools(
     };
     let can_defer_user_messages = catalog_uses_message_user
         && features.enabled(Feature::DeferAsyncUserMessaging)
-        && tool_search_enabled(context.model_info, registry);
+        && tool_search_enabled(context.turn_context, context.model_info, registry);
     let model_only_message_exposure = if can_defer_user_messages {
         ToolExposure::DeferredModelOnly
     } else {
