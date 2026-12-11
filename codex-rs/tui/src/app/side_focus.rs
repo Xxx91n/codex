@@ -447,8 +447,16 @@ impl App {
         {
             let result = self.select_agent_thread(tui, app_server, child).await;
             if result.is_ok() && self.current_displayed_thread_id() == Some(child) {
-                // The outgoing parent's view is still here until Park runs.
-                self.focus_current_parent_view(tui);
+                if let Some(parent) = previous_thread
+                    && let Some(view) = self.thread_views.get_including_voice_mut(
+                        self.thread_view_key(parent),
+                        &mut self.background_voice,
+                    )
+                {
+                    view.cancel_browsing(/*overlay*/ None);
+                    clear_transcript_interaction(&mut view.transcript_view, &view.transcript_cells);
+                }
+                self.cancel_pending_key_chord();
             }
             result
         } else if sidebar && child.is_none() {
@@ -505,7 +513,11 @@ impl App {
             pane.agents.pending_link = None;
         }
         self.cancel_transcript_browsing(tui);
-        clear_transcript_interaction(&mut self.transcript_view, &self.transcript_cells);
+        let thread_view = self.thread_views.current_mut();
+        clear_transcript_interaction(
+            &mut thread_view.transcript_view,
+            &thread_view.transcript_cells,
+        );
         self.cancel_pending_key_chord();
     }
 

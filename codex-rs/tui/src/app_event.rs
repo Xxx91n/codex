@@ -173,7 +173,11 @@ pub(crate) enum HistoryLookupResponse {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConsolidationScrollbackReflow {
+    /// Passive recovery must leave already printed terminal history intact.
+    Preserve,
     IfResizeReflowRan,
+    /// Keep the streamed rows only if they match the finished answer at the current width.
+    VerifyTableRows,
     Required,
 }
 
@@ -364,12 +368,18 @@ impl std::fmt::Debug for OriginRequestHandle {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, IntoStaticStr)]
 pub(crate) enum AppEvent {
+    ThreadViewEvent {
+        view_id: crate::backend_id::ThreadViewId,
+        event: Box<AppEvent>,
+    },
+    ThreadInterruptFailed(Arc<crate::app::ThreadInterruptFailure>),
     BackendCompletion {
         backend_id: BackendId,
         generation: Uuid,
         event: Box<AppEvent>,
     },
     StatuslineRead(crate::chatwidget::StatuslineReadEvent),
+    Dot(crate::dot::Event),
     AccountEmailLoaded {
         request_id: uuid::Uuid,
         email: Option<String>,
@@ -406,7 +416,7 @@ pub(crate) enum AppEvent {
         id: Uuid,
         backend_id: crate::backend_id::BackendId,
         rows: Vec<(Thread, bool)>,
-        cursor: crate::app::agents_overview_discovery::AgentsOverviewDiscovery,
+        cursor: crate::app::agents_overview_discovery::HistoryCursor,
         ok: bool,
     },
     RefreshViewedThread {
@@ -425,11 +435,11 @@ pub(crate) enum AppEvent {
         request_id: Uuid,
         result: Result<AgentsOverviewThreadRefresh, String>,
     },
-    /// Switch to a root session selected from the shared dashboard.
     /// Open a linked conversation in its owning session tree.
     OpenThreadLink {
         thread_id: ThreadId,
     },
+    /// Switch to a root session selected from the shared dashboard.
     SelectAgentsOverviewThread {
         thread_id: ThreadId,
     },
@@ -706,6 +716,9 @@ pub(crate) enum AppEvent {
     /// Retry queued input after the transcript copy owner is released.
     TranscriptCopyClosed,
 
+    /// Release queued input after earlier editor actions have been applied.
+    ResumeQueuedInput(Arc<()>),
+
     /// Copy text through the session clipboard worker.
     CopySelection {
         feedback: Option<crate::chatwidget::StatusCopyFeedback>,
@@ -851,9 +864,7 @@ pub(crate) enum AppEvent {
     /// Move the outgoing transcript once its previously queued history edits have run.
     ParkSideCompanion {
         pair: ThreadId,
-        thread_id: ThreadId,
-        stream: Option<CapturedSideStream>,
-        display: CapturedSideDisplay,
+        owner: crate::backend_id::ThreadViewId,
     },
 
     /// Release input and drawing after the destination snapshot's queued history edits.
@@ -1463,6 +1474,10 @@ pub(crate) enum AppEvent {
     FollowTranscript,
 
     InsertHistoryCell(Box<dyn HistoryCell>),
+    InsertRecoveredHistoryCell {
+        cell: Box<dyn HistoryCell>,
+        order: Arc<crate::thread_transcript::RecoveryOrder>,
+    },
     /// Finish a command whose running cell has already been committed to history.
     CompleteBackgroundCommand(Box<crate::exec_cell::ExecCell>),
     /// FIFO barrier after the completed turn's history insertions.
@@ -1497,8 +1512,8 @@ pub(crate) enum AppEvent {
     /// finalization. The `App` handler walks backward through `transcript_cells`
     /// to find the `AgentMessageCell` run and splices in the consolidated cell.
     /// The `cwd` keeps local file-link display stable across the final re-render.
-    /// `scrollback_reflow` lets table-tail finalization force the already-emitted
-    /// terminal scrollback to be rebuilt from the consolidated source-backed cell.
+    /// `scrollback_reflow` requests a rebuild when finalization can change rows
+    /// already in terminal scrollback, such as links resolved by late definitions.
     /// `deferred_history_cell` lets callers add the final stream tail to the
     /// transcript without first writing its provisional render to scrollback.
     ConsolidateAgentMessage {
@@ -1506,6 +1521,7 @@ pub(crate) enum AppEvent {
         emitted_cells: usize,
         phase: Option<codex_protocol::models::MessagePhase>,
         interrupted_item: Option<(String, String)>,
+        completed_item_id: Option<String>,
         source: String,
         copy_source: Option<String>,
         cwd: PathBuf,
@@ -1526,7 +1542,7 @@ pub(crate) enum AppEvent {
     ///
     /// Emitted by `ChatWidget::on_plan_item_completed` after plan stream
     /// finalization.
-    ConsolidateProposedPlan(String),
+    ConsolidateProposedPlan(crate::streaming::controller::FinalizedPlan),
 
     StartCommitAnimation,
     StopCommitAnimation,
@@ -1980,7 +1996,7 @@ pub(crate) enum AppEvent {
     },
     /// Async update of Git summary fields for status line rendering.
     StatusLineGitSummaryUpdated {
-        cwd: PathBuf,
+        task: tokio::task::Id,
         summary: crate::chatwidget::StatusLineGitSummary,
     },
     /// Async update of the workspace notification headline for status line rendering.
