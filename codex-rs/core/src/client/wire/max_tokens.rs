@@ -123,6 +123,8 @@ mod tests {
             supports_experimental_context: false,
             max_output_tokens,
             code_mode_all_tools_schema: None,
+            compress_skill_paths: None,
+            deferred_message_user_tools: false,
         }
     }
 
