@@ -430,6 +430,7 @@ impl Session {
             .extend_pending_input_for_turn_state(&turn_state, pending_items)
             .await;
         // Record lineage only when the task starts: settings changes can invalidate a reservation.
+        crate::cyber_access_program::record_prediction_source(self, &turn_context);
         self.record_started_turn(
             &turn_context.sub_id,
             (task_kind == TaskKind::Regular).then(|| turn_context.attribution()),
@@ -465,6 +466,7 @@ impl Session {
         let ctx = Arc::clone(&turn_context);
         let task_for_run = Arc::clone(&task);
         let task_cancellation_token = cancellation_token.child_token();
+        self.bind_input_transcription(&turn_context, &task_cancellation_token);
         // Task-owned turn spans keep a core-owned span open for the
         // full task lifecycle after the submission dispatch span ends.
         let reasoning_effort = turn_context.effective_reasoning_effort_for_tracing();
@@ -1131,6 +1133,7 @@ impl Session {
             EventMsg::TurnAborted(TurnAbortedEvent {
                 root_turn_id: Some(turn_context.root_turn_id()),
                 turn_id: Some(turn_context.sub_id.clone()),
+                client_turn_id: turn_context.client_turn_id.clone(),
                 reason,
                 error,
                 started_at,
@@ -1148,6 +1151,7 @@ impl Session {
             EventMsg::TurnComplete(TurnCompleteEvent {
                 root_turn_id: Some(turn_context.root_turn_id()),
                 turn_id: turn_context.sub_id.clone(),
+                client_turn_id: turn_context.client_turn_id.clone(),
                 last_agent_message,
                 error,
                 started_at,
@@ -1220,7 +1224,7 @@ impl Session {
     pub(crate) async fn close_unified_exec_processes(&self) {
         self.services
             .unified_exec_manager
-            .terminate_all_processes()
+            .terminate_all_processes(/*graceful*/ true)
             .await;
     }
 
@@ -1427,6 +1431,7 @@ impl Session {
         let event = EventMsg::TurnAborted(TurnAbortedEvent {
             root_turn_id: Some(task.turn_context.root_turn_id()),
             turn_id: Some(task.turn_context.sub_id.clone()),
+            client_turn_id: task.turn_context.client_turn_id.clone(),
             reason,
             error,
             started_at,
