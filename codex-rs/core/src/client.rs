@@ -32,6 +32,13 @@ use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
 mod response_delivery;
+mod wire;
+
+const CHAT_COMPLETIONS_ENDPOINT: &str = "/chat/completions";
+
+const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 8_192;
+
+const ANTHROPIC_MESSAGES_ENDPOINT: &str = "/messages";
 #[path = "client_tool_metadata.rs"]
 mod tool_metadata;
 
@@ -2419,6 +2426,7 @@ impl ResponsesHttpExecutor<'_> {
                         client: Arc::clone(&self.client.state),
                         interceptors,
                         continuation: None,
+                    preempt_reconciler: None,
                     });
                 }
                 Err(ApiError::Transport(unauthorized_transport))
@@ -2868,6 +2876,7 @@ impl ModelClientSession {
                 client: Arc::clone(&self.client.state),
                 interceptors,
                 continuation: Some(last_response_tx),
+            preempt_reconciler: None,
             };
             self.websocket_session.last_response_rx = Some(last_response_rx);
             return Ok(WebsocketStreamOutcome::Stream(Box::new(stream)));
@@ -3023,6 +3032,7 @@ impl ModelClientSession {
         inference_trace: &InferenceTraceContext,
     ) -> Result<OpenedModelResponse> {
         let wire_api = self.client.state.provider.info().wire_api;
+        let fork_effort = sampling.reasoning_effort.clone();
         match wire_api {
             WireApi::Responses => {
                 if let Some(generation) = self.client.active_websocket_generation() {
@@ -3062,6 +3072,28 @@ impl ModelClientSession {
                         inference_trace,
                     )
                     .await
+            }
+            WireApi::Chat => {
+                self.stream_chat_completions(
+                    prompt,
+                    fork_effort,
+                    model_info,
+                    session_telemetry,
+                    responses_metadata,
+                    inference_trace,
+                )
+                .await
+            }
+            WireApi::Anthropic => {
+                self.stream_anthropic_messages(
+                    prompt,
+                    fork_effort,
+                    model_info,
+                    session_telemetry,
+                    responses_metadata,
+                    inference_trace,
+                )
+                .await
             }
         }
     }
@@ -3254,6 +3286,10 @@ pub(crate) struct OpenedModelResponse {
     client: Arc<ModelClientState>,
     interceptors: Vec<Box<dyn codex_extension_api::ModelResponseInterceptor>>,
     continuation: Option<oneshot::Sender<LastResponse>>,
+    /// Fork seam: the reconciler of the wire that produced `stream`, paired with
+    /// the stream's own preempt handle in `deliver` (ADR-0013, ADR-0015). `None`
+    /// on the Responses wires (spec N-02).
+    preempt_reconciler: Option<fn(Vec<ResponseItem>) -> Vec<ResponseItem>>,
 }
 
 impl OpenedModelResponse {
@@ -3495,6 +3531,7 @@ where
     SamplingStream {
         upstream_request_id: request_id,
         routing_affinity: None,
+        preempt: None,
         rx_event,
         interrupt: None,
         consumer_dropped: consumer_dropped_for_stream,
