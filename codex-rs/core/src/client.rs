@@ -2426,7 +2426,7 @@ impl ResponsesHttpExecutor<'_> {
                         client: Arc::clone(&self.client.state),
                         interceptors,
                         continuation: None,
-                    preempt_reconciler: None,
+                        preempt_reconciler: None,
                     });
                 }
                 Err(ApiError::Transport(unauthorized_transport))
@@ -2876,7 +2876,7 @@ impl ModelClientSession {
                 client: Arc::clone(&self.client.state),
                 interceptors,
                 continuation: Some(last_response_tx),
-            preempt_reconciler: None,
+                preempt_reconciler: None,
             };
             self.websocket_session.last_response_rx = Some(last_response_rx);
             return Ok(WebsocketStreamOutcome::Stream(Box::new(stream)));
