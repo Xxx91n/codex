@@ -767,6 +767,7 @@ async fn finish_messages_stream(
     let _ = tx_event
         .send(Ok(ResponseEvent::Completed {
             response_id,
+            engine_timing: None,
             token_usage: usage,
             end_turn: Some(true),
             usage_metadata: None,

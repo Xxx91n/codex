@@ -4838,7 +4838,7 @@ dependencies = [
 
 [[package]]
 name = "codex-plugin-materialization"
-version = "0.0.0"
+version = "0.177.4-tri.1"
 dependencies = [
  "chrono",
  "codex-api",
