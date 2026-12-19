@@ -124,6 +124,8 @@ mod tests {
             max_output_tokens,
             code_mode_all_tools_schema: None,
             compress_skill_paths: None,
+            pathless_host_skills: None,
+            skill_catalog_layout: None,
             deferred_message_user_tools: false,
         }
     }
