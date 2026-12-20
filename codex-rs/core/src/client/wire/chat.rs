@@ -79,7 +79,7 @@ impl ModelClientSession {
             let compression = executor.responses_request_compression(client_setup.auth.as_ref());
             let responses_options = executor
                 .build_responses_options(
-                    &self.turn_state,
+                    &self.turn_state.token,
                     responses_metadata,
                     compression,
                     /*use_responses_lite*/ false,
@@ -126,6 +126,7 @@ impl ModelClientSession {
                         client: std::sync::Arc::clone(&self.client.state),
                         interceptors,
                         continuation: None,
+                        http_completed: None,
                         // The handle only means something paired with this wire's
                         // own reconciler (ADR-0013); `deliver` assembles the seam.
                         preempt_reconciler: Some(reconcile_preempted),
