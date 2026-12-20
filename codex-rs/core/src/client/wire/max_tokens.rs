@@ -127,6 +127,9 @@ mod tests {
             pathless_host_skills: None,
             skill_catalog_layout: None,
             deferred_message_user_tools: false,
+            defer_environment_context: false,
+            defer_skill_tools: None,
+            short_skill_tool_descriptions: None,
         }
     }
 
