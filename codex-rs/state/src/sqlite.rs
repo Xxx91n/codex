@@ -264,6 +264,8 @@ impl SqliteConfig {
     /// The checksum family the runtime maintains across startups.
     pub fn maintained_checksum_family(&self) -> Option<ChecksumFamily> {
         self.maintained_checksum_family
+    }
+
     /// Exercise NFS journal and metadata policies against a temporary local database.
     pub fn new_for_testing_on_nfs(sqlite_home: AbsolutePathBuf) -> Self {
         Self {
