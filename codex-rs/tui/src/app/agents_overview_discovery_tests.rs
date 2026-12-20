@@ -2746,6 +2746,9 @@ async fn visible_cloud_history_pages_without_ui_polls_and_stops_on_drop() -> Res
         panic!("expected a visible Cloud resume")
     };
     assert_eq!(params.thread_id, id.to_string());
+    Ok(())
+}
+
 async fn scrolling_past_stalled_cloud_tasks_releases_their_open_slots() -> Result<()> {
     let mut app = make_test_app().await;
     let owner = BackendId::new();
