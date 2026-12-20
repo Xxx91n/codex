@@ -3628,6 +3628,33 @@ async fn started_thread_from_fork_response(
     })
 }
 
+fn display_permission_profile_from_thread_response(
+    sandbox: &codex_app_server_protocol::SandboxPolicy,
+    cwd: &PathUri,
+    config: &Config,
+    thread_params_mode: ThreadParamsMode,
+) -> Result<PermissionProfile, String> {
+    match thread_params_mode {
+        ThreadParamsMode::Embedded
+            if matches!(
+                config.permissions.effective_permission_profile(),
+                PermissionProfile::Disabled
+            ) && !matches!(
+                sandbox,
+                codex_app_server_protocol::SandboxPolicy::DangerFullAccess
+            ) =>
+        {
+            sandbox
+                .permission_profile_for_cwd(cwd)
+                .map_err(|err| err.to_string())
+        }
+        ThreadParamsMode::Embedded => Ok(config.permissions.effective_permission_profile()),
+        ThreadParamsMode::Remote | ThreadParamsMode::Cloud => sandbox
+            .permission_profile_for_cwd(cwd)
+            .map_err(|err| err.to_string()),
+    }
+}
+
 async fn thread_session_state_from_thread_start_response(
     response: &ThreadStartResponse,
     local_settings: &LocalSettings,
@@ -3837,6 +3864,7 @@ async fn thread_session_state_from_thread_response(
         // Embedded execution settings can differ from the server's confirmed profile.
         confirmed_permissions: confirmed_profile.map(|profile| {
             Arc::new(crate::session_state::ConfirmedPermissions {
+                block_directory_fork: false,
                 profile,
                 active: active_permission_profile.clone(),
                 policy: approval_policy,
