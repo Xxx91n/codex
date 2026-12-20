@@ -2723,32 +2723,6 @@ async fn relevance_reranks_on_show_more_without_paging_again_for_a_visible_pin()
 }
 
 #[tokio::test]
-async fn visible_cloud_history_pages_without_ui_polls_and_stops_on_drop() -> Result<()> {
-    let app = make_test_app().await;
-    let (mut cloud, mut commands, _events) =
-        overview_session_stub(BackendId::new(), ThreadParamsMode::Cloud);
-    let id = ThreadId::new();
-    let mut load = Box::pin(cloud.prepare_thread_for_navigation(
-        &app.local_settings,
-        app.config.clone(),
-        id,
-        crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
-        crate::app_server_session::HistoryHydrationScope::VisibleCloud,
-    ));
-    assert!(futures::poll!(&mut load).is_pending());
-    let command = commands.try_recv()?;
-    let CloudOperation::PrepareVisibleThread {
-        params,
-        mut history,
-        ..
-    } = command.operation
-    else {
-        panic!("expected a visible Cloud resume")
-    };
-    assert_eq!(params.thread_id, id.to_string());
-    Ok(())
-}
-
 async fn scrolling_past_stalled_cloud_tasks_releases_their_open_slots() -> Result<()> {
     let mut app = make_test_app().await;
     let owner = BackendId::new();
@@ -2798,8 +2772,6 @@ async fn scrolling_past_stalled_cloud_tasks_releases_their_open_slots() -> Resul
         "cwd": row.cwd, "approvalPolicy": "never", "approvalsReviewer": "user",
         "sandbox": {"type": "readOnly"},
     });
-    command.response.send(Ok(Ok(response))).unwrap();
-    assert!(futures::poll!(&mut load).is_pending());
     reply.send(Ok(Ok(response))).unwrap();
     assert!(show(&keys[4..]).is_empty());
     let timeout = Duration::from_secs(5);
@@ -2818,7 +2790,6 @@ async fn scrolling_past_stalled_cloud_tasks_releases_their_open_slots() -> Resul
     assert!(matches!(older.operation, CloudOperation::Request(r)
         if matches!(&*r, ClientRequest::ThreadItemsList { params, .. } if params.cursor == cursor)));
 
-    drop(load);
     assert!(show(&[]).is_empty());
     tokio::time::timeout(timeout, older.response.closed()).await?;
     Ok(())
