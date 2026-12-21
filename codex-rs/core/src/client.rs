@@ -137,6 +137,7 @@ use tracing::warn;
 use crate::attestation::AttestationContext;
 use crate::attestation::AttestationProvider;
 use crate::attestation::X_OAI_ATTESTATION_HEADER;
+use crate::client_common::PreemptSeam;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
 use crate::client_common::ResponseStream;
@@ -3368,6 +3369,10 @@ impl OpenedModelResponse {
         let routing_affinity = self.stream.routing_affinity.take();
         let request_id = self.stream.upstream_request_id.take();
         let interrupt = self.stream.interrupt.take();
+        // Fork seam: take the wire's preempt handle before the stream is wrapped.
+        // The handle only means something paired with the wire's own reconciler;
+        // the Responses wires pass no reconciler, so their seam stays None (spec N-02).
+        let preempt = self.stream.preempt.take();
         // A response interceptor can hold even the first token until completion. Measure
         // ordinary turn TTFT on the decoded provider stream, before any such wait.
         let provider_stream = if let Some(turn) = sampling_turn {
@@ -3408,6 +3413,9 @@ impl OpenedModelResponse {
             delivery,
         );
         stream.interrupt = interrupt;
+        stream.preempt = preempt
+            .zip(self.preempt_reconciler)
+            .map(|(handle, reconcile)| PreemptSeam { handle, reconcile });
         stream.routing_affinity = routing_affinity;
         Ok(stream)
     }
