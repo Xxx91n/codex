@@ -533,12 +533,18 @@ impl SqliteConfig {
             RuntimeDbInitError::new(spec.label, "open", path.as_path(), source)
         })?;
         let started = Instant::now();
+        if self.maintained_checksum_family.is_none() {
+            let binary_family = embedded_binary_family(migrator);
+            if let Some(drift) = detect_checksum_family_drift(&pool, migrator, binary_family)
+                .await
+                .unwrap_or(None)
+            {
+                let fingerprint = drift.fingerprint();
+                maybe_show_family_notice(self.home(), &fingerprint, &drift.notice_text());
+                return Err(anyhow::anyhow!(drift.guidance()));
+            }
+        }
         let migrate_result = migrate(&pool, migrator, spec.kind).await;
-        // Fork (checksum family, tickets 29/31/35): on `VersionMismatch` (i.e. a
-        // genuine checksum drift that upstream's `run_migrations` EOL tolerance
-        // could not bridge), run the family drift detection / EOL repair first,
-        // then retry the same wrapped migration once before giving up. The
-        // maintained-family knob (ticket 35) keeps `auto` read-only.
         let migrate_result = match &migrate_result {
             Err(error)
                 if matches!(
@@ -548,16 +554,9 @@ impl SqliteConfig {
             {
                 let binary_family = embedded_binary_family(migrator);
                 if self.maintained_checksum_family.is_none() {
-                    let drift = detect_checksum_family_drift(&pool, migrator, binary_family)
-                        .await
-                        .unwrap_or(None);
-                    if let Some(drift) = drift {
-                        let fingerprint = drift.fingerprint();
-                        maybe_show_family_notice(self.home(), &fingerprint, &drift.notice_text());
-                        return Err(anyhow::anyhow!(drift.guidance()));
-                    }
-                    // Drift probe could not certify an EOL-only drift: keep
-                    // sqlx's own VersionMismatch error verbatim.
+                    // `auto` already probed the family before migrating; a
+                    // VersionMismatch here is genuine drift/tampering, so keep
+                    // sqlx's own error verbatim.
                     migrate_result
                 } else {
                     // Ticket 31 explicit opt-in (crlf/lf): rewrite the stored
