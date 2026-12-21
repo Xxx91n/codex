@@ -450,6 +450,10 @@ impl Borrow<ResponseItem> for ResponseItemEnvelope {
 
 /// Persisted rollout item used by core history and rollout storage.
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "ResponseItemEnvelope carries optional harness metadata; boxing the variant would change the Rust API."
+)]
 pub enum RolloutItem {
     SessionMeta(Box<SessionMetaLine>),
     /// Complete dynamic-tool catalog for subsequent model steps, including an empty catalog.
