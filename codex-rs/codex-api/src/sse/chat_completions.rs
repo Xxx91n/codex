@@ -559,6 +559,7 @@ async fn emit_chat_completion_items(
 
     let _ = tx_event
         .send(Ok(ResponseEvent::Completed {
+            interrupted: false,
             response_id,
             engine_timing: None,
             token_usage: usage,
