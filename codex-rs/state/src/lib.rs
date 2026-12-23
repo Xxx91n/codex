@@ -12,7 +12,6 @@ const _: () = assert!(
 
 mod audit;
 mod checksum_family_notice;
-mod delegated_preview;
 mod eol_checksum_repair;
 mod delivered_prompt;
 mod extract;
