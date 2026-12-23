@@ -485,7 +485,7 @@ impl CodexResponsesMetadata {
             client_metadata.insert(ROOT_TURN_ID_KEY.to_string(), root_turn_id.clone());
         }
         if self.has_turn_metadata()
-            && let Some(turn_metadata_json) = self.provider_turn_metadata_json(include_internal)
+            && let Some(turn_metadata_json) = self.provider_turn_metadata_json(_include_internal)
         {
             client_metadata.insert(X_CODEX_TURN_METADATA_HEADER.to_string(), turn_metadata_json);
         }
