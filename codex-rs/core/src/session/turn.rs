@@ -3486,6 +3486,7 @@ async fn try_run_sampling_request(
                     )
                     .await;
                     break Ok(SamplingRequestResult {
+                        lineage: None,
                         needs_follow_up: true,
                         mailbox_preempted: false,
                         worker_self_stop: false,
